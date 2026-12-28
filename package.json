@@ -30,13 +30,13 @@
   ],
   "license": "MIT",
   "author": "hanpiye",
-  "homepage": "https://github.com/hanpiye/magpie-pascal#readme",
+  "homepage": "https://github.com/RAKiQWQ/magpie-pascal#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hanpiye/magpie-pascal.git"
+    "url": "git+https://github.com/RAKiQWQ/magpie-pascal.git"
   },
   "bugs": {
-    "url": "https://github.com/hanpiye/magpie-pascal/issues"
+    "url": "https://github.com/RAKiQWQ/magpie-pascal/issues"
   },
   "scripts": {
     "test": "node --test index.test.mjs",

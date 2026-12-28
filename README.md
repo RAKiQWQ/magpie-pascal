@@ -1,5 +1,7 @@
 # magpie-pascal
 
+> **本仓库是 [`hanpiye/magpie-pascal`](https://github.com/hanpiye/magpie-pascal) 的 fork**：在原作者版本基础上修复并补全了**图片输入（读图 / 粘贴图片）**支持。安装时请使用 `github:RAKiQWQ/magpie-pascal`；`github:hanpiye/magpie-pascal` 仍是原主未包含该修复的版本。
+
 将 **Pascal Editor**（[`editor.pascal.app`](https://editor.pascal.app)）接入 **[Magpie](https://usemagpie.ai)**（同时兼容 OpenCode 1.x）的 Provider 插件，零第三方依赖，开箱即用。
 
 让你在 Claude Code、Claude Desktop、Codex、OpenCode、Cline 等任意连接到 Magpie 网关的客户端中直接使用 Pascal 的 **Claude 5.6**、**Architect Pro / High** 及其他 Automations 模型，并完整支持多账号池、故障转移、1M 上下文临时文件溢出、按工作区自动隔离项目、压缩自动轮换线程与本地工具调用。
@@ -29,7 +31,7 @@
 ### 方式一：通过 GitHub 直接安装（推荐）
 
 ```bash
-magpie plugin add github:hanpiye/magpie-pascal
+magpie plugin add github:RAKiQWQ/magpie-pascal
 ```
 
 ### 方式二：通过本地目录安装
@@ -38,7 +40,9 @@ magpie plugin add github:hanpiye/magpie-pascal
 magpie plugin add ./magpie-pascal
 ```
 
-或在 Magpie 桌面端打开 **Plugins → Add a plugin**，直接输入 `github:hanpiye/magpie-pascal` 或选择本地 `magpie-pascal` 文件夹。
+或在 Magpie 桌面端打开 **Plugins → Add a plugin**，直接输入 `github:RAKiQWQ/magpie-pascal` 或选择本地 `magpie-pascal` 文件夹。
+
+> 如果之前装过 `github:hanpiye/magpie-pascal`，请先移除旧插件再安装本仓库版本，否则 Magpie 里仍是原主不支持图片的版本。
 
 ---
 
@@ -122,4 +126,6 @@ npm test
 
 ## 致谢与许可
 
-基于 [`pascal2cc`](https://github.com/xxzzddxzd/pascal2cc) 的 Pascal 桥接逻辑重构适配 Magpie 插件体系。基于 [MIT License](./LICENSE) 开源。
+- 原项目：[`hanpiye/magpie-pascal`](https://github.com/hanpiye/magpie-pascal)（本仓库在其 `9df1cc5` 基础上新增图片输入支持）
+- 上游桥接逻辑基于 [`pascal2cc`](https://github.com/xxzzddxzd/pascal2cc) 重构适配 Magpie 插件体系
+- 基于 [MIT License](./LICENSE) 开源。
