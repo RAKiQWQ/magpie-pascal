@@ -63,20 +63,99 @@ export function anthropicErrorResponse(status, type, message, extraHeaders = {})
   );
 }
 
-export function buildAnthropicUsage(inputTokens, outputTokens, cachedTokens = 0) {
+export function buildAnthropicUsage(inputTokens, outputTokens, cachedTokens = 0, opts = {}) {
+  const { cacheWriteTokens = 0, cacheUnknown = false, inputIsUncached = false } = opts;
   const safeIn = Number.isFinite(inputTokens) && inputTokens >= 0 ? Math.floor(inputTokens) : 0;
   const safeOut = Number.isFinite(outputTokens) && outputTokens >= 0 ? Math.floor(outputTokens) : 0;
   const safeCached = Number.isFinite(cachedTokens) && cachedTokens > 0 ? Math.floor(cachedTokens) : 0;
-  if (safeCached > 0) {
+  const safeWrite = Number.isFinite(cacheWriteTokens) && cacheWriteTokens > 0 ? Math.floor(cacheWriteTokens) : 0;
+
+  if (cacheUnknown && safeCached === 0 && safeWrite === 0) {
     return {
-      input_tokens: Math.max(0, safeIn - safeCached),
+      input_tokens: safeIn,
       output_tokens: safeOut,
-      cache_read_input_tokens: safeCached,
+      magpie_cache_unknown: true,
     };
   }
+
+  const uncachedInput = inputIsUncached ? safeIn : Math.max(0, safeIn - safeCached - safeWrite);
   return {
-    input_tokens: safeIn,
+    input_tokens: uncachedInput,
     output_tokens: safeOut,
+    ...(safeCached > 0 ? { cache_read_input_tokens: safeCached } : {}),
+    ...(safeWrite > 0 ? { cache_creation_input_tokens: safeWrite } : {}),
+  };
+}
+
+function readNonNegNumber(val) {
+  return typeof val === "number" && Number.isFinite(val) && val >= 0 ? Math.floor(val) : null;
+}
+
+export function extractPascalUsage(resultObj, run = null, outputText = "") {
+  const runUsage = run?.usage && typeof run.usage === "object" ? run.usage : null;
+  const resUsage = resultObj?.usage && typeof resultObj.usage === "object" ? resultObj.usage : null;
+  const raw = { ...(runUsage || {}), ...(resUsage || {}) };
+  const usageKeys = Object.keys(raw);
+
+  const rawInput = readNonNegNumber(raw.input_tokens) ?? readNonNegNumber(raw.prompt_tokens) ?? 0;
+  const fallbackOut = Math.max(1, Math.ceil(String(outputText || "").length / 4));
+  const outputTokens = readNonNegNumber(raw.output_tokens) ?? readNonNegNumber(raw.completion_tokens) ?? fallbackOut;
+
+  const anthropicCacheRead = readNonNegNumber(raw.cache_read_input_tokens);
+  const anthropicCacheWrite = readNonNegNumber(raw.cache_creation_input_tokens);
+  if (anthropicCacheRead !== null || anthropicCacheWrite !== null) {
+    const cachedTokens = anthropicCacheRead ?? 0;
+    const cacheWriteTokens = anthropicCacheWrite ?? 0;
+    const totalInput = rawInput + cachedTokens + cacheWriteTokens;
+    return {
+      inputTokens: totalInput,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      cacheReported: true,
+      usageKeys,
+      anthropicUsage: buildAnthropicUsage(rawInput, outputTokens, cachedTokens, {
+        cacheWriteTokens,
+        inputIsUncached: true,
+      }),
+    };
+  }
+
+  const oaiCacheRead =
+    readNonNegNumber(raw.input_tokens_details?.cached_tokens) ??
+    readNonNegNumber(raw.prompt_tokens_details?.cached_tokens) ??
+    readNonNegNumber(raw.cached_tokens) ??
+    readNonNegNumber(raw.cached_input_tokens);
+  const oaiCacheWrite =
+    readNonNegNumber(raw.input_tokens_details?.cache_creation_tokens) ??
+    readNonNegNumber(raw.prompt_tokens_details?.cache_creation_tokens) ??
+    readNonNegNumber(raw.cache_creation_tokens);
+
+  if (oaiCacheRead !== null || oaiCacheWrite !== null) {
+    const cachedTokens = oaiCacheRead ?? 0;
+    const cacheWriteTokens = oaiCacheWrite ?? 0;
+    return {
+      inputTokens: rawInput,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      cacheReported: true,
+      usageKeys,
+      anthropicUsage: buildAnthropicUsage(rawInput, outputTokens, cachedTokens, {
+        cacheWriteTokens,
+        inputIsUncached: false,
+      }),
+    };
+  }
+
+  return {
+    inputTokens: rawInput,
+    outputTokens,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    cacheReported: false,
+    usageKeys,
+    anthropicUsage: buildAnthropicUsage(rawInput, outputTokens, 0, { cacheUnknown: true }),
   };
 }
 
@@ -93,7 +172,7 @@ export function syntheticAnthropicResponse(requestedModel, text, isStream) {
         content: [{ type: "text", text }],
         stop_reason: "end_turn",
         stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: outTok },
+        usage: { input_tokens: 1, output_tokens: outTok, magpie_cache_unknown: true },
       }),
       {
         status: 200,
@@ -117,7 +196,7 @@ export function syntheticAnthropicResponse(requestedModel, text, isStream) {
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: 1, output_tokens: 0 },
+        usage: { input_tokens: 1, output_tokens: 0, magpie_cache_unknown: true },
       },
     }),
   );

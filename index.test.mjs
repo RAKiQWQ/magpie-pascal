@@ -437,6 +437,7 @@ test("Saved Automation flow: 429 slot rotation, Stage-1 escalation retry, SSE ou
   assert.equal(msgDelta.data.delta.stop_reason, "tool_use");
   assert.equal(msgDelta.data.usage.input_tokens, 25000);
   assert.equal(msgDelta.data.usage.output_tokens, 80);
+  assert.equal(msgDelta.data.usage.magpie_cache_unknown, true);
   assert.ok(pollCount >= 2);
 });
 
@@ -791,4 +792,65 @@ test("Request object input, ?beta=true query, and Architect 409 retry + agent sc
   assert.equal(data.stop_reason, "tool_use");
   assert.equal(data.content.find((b) => b.type === "tool_use").name, "Bash");
 });
+
+test("extractPascalUsage handles OpenAI, Anthropic, run-level, and unreported cache formats", () => {
+  // 1. OpenAI Responses format (input_tokens includes cached_tokens)
+  const oai = _internal.extractPascalUsage({
+    usage: { input_tokens: 1000, output_tokens: 50, input_tokens_details: { cached_tokens: 400 } },
+  });
+  assert.equal(oai.cacheReported, true);
+  assert.equal(oai.inputTokens, 1000);
+  assert.deepEqual(oai.anthropicUsage, {
+    input_tokens: 600,
+    output_tokens: 50,
+    cache_read_input_tokens: 400,
+  });
+
+  // 2. OpenAI Responses turn 1 (explicitly reported 0 cached_tokens -> not unknown)
+  const oaiZero = _internal.extractPascalUsage({
+    usage: { input_tokens: 1000, output_tokens: 50, input_tokens_details: { cached_tokens: 0 } },
+  });
+  assert.equal(oaiZero.cacheReported, true);
+  assert.deepEqual(oaiZero.anthropicUsage, { input_tokens: 1000, output_tokens: 50 });
+
+  // 3. Anthropic format (input_tokens already excludes cache_read/cache_creation)
+  const anth = _internal.extractPascalUsage({
+    usage: {
+      input_tokens: 500,
+      output_tokens: 40,
+      cache_read_input_tokens: 12000,
+      cache_creation_input_tokens: 300,
+    },
+  });
+  assert.equal(anth.cacheReported, true);
+  assert.equal(anth.inputTokens, 12800);
+  assert.deepEqual(anth.anthropicUsage, {
+    input_tokens: 500,
+    output_tokens: 40,
+    cache_read_input_tokens: 12000,
+    cache_creation_input_tokens: 300,
+  });
+
+  // 4. Flat cached_tokens on run.usage fallback
+  const flat = _internal.extractPascalUsage(
+    { usage: { input_tokens: 2000, output_tokens: 30 } },
+    { usage: { cached_tokens: 1500 } },
+  );
+  assert.equal(flat.cacheReported, true);
+  assert.deepEqual(flat.anthropicUsage, {
+    input_tokens: 500,
+    output_tokens: 30,
+    cache_read_input_tokens: 1500,
+  });
+
+  // 5. No cache fields reported -> magpie_cache_unknown: true
+  const unknown = _internal.extractPascalUsage({ usage: { input_tokens: 32400, output_tokens: 2900 } });
+  assert.equal(unknown.cacheReported, false);
+  assert.deepEqual(unknown.anthropicUsage, {
+    input_tokens: 32400,
+    output_tokens: 2900,
+    magpie_cache_unknown: true,
+  });
+});
+
 

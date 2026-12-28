@@ -9,7 +9,6 @@ import {
 } from "./pascal-client.mjs";
 import {
   anthropicErrorResponse,
-  buildAnthropicUsage,
   buildAssetOverflowEvent,
   buildEventObject,
   buildFullContextBundle,
@@ -23,6 +22,7 @@ import {
   extractEarliestUserGoal,
   extractLatestUserGoal,
   extractOutputTextFromResponse,
+  extractPascalUsage,
   extractReasoningFromResponse,
   extractSystemText,
   extractTextFromContent,
@@ -597,10 +597,15 @@ async function handleAutomationModelRun({
 
     const { run, resultObj, outputText } = outcome;
     const reasoningText = extractReasoningFromResponse(resultObj);
-    const usage = resultObj?.usage || {};
-    const inputTokens = usage.input_tokens ?? 0;
-    const cachedTokens = usage.input_tokens_details?.cached_tokens ?? 0;
-    const outputTokens = usage.output_tokens ?? Math.max(1, Math.ceil(outputText.length / 4));
+    const {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      cacheReported,
+      usageKeys,
+      anthropicUsage,
+    } = extractPascalUsage(resultObj, run, outputText);
     const { blocks: parsedBlocks, hasToolUse } = parsed;
 
     const finalBlocks = [];
@@ -609,7 +614,6 @@ async function handleAutomationModelRun({
     }
     finalBlocks.push(...parsedBlocks);
     const stopReason = hasToolUse ? "tool_use" : "end_turn";
-    const anthropicUsage = buildAnthropicUsage(inputTokens, outputTokens, cachedTokens);
 
     state.log("info", "Pascal model run completed", {
       runId: run.id,
@@ -617,6 +621,9 @@ async function handleAutomationModelRun({
       credits: run.credits,
       inputTokens,
       cachedTokens,
+      ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+      cacheReported,
+      usageKeys,
       outputTokens,
       stopReason,
       ...(retried ? { retried: true } : {}),
@@ -1423,10 +1430,15 @@ async function handleArchitectResponses({
       }
     }
 
-    const usage = outcome.response?.usage || {};
-    const inputTokens = usage.input_tokens ?? 0;
-    const outputTokens = usage.output_tokens ?? Math.max(1, Math.ceil((outcome.outputText || "").length / 4));
-    const cachedTokens = usage.input_tokens_details?.cached_tokens ?? 0;
+    const {
+      inputTokens,
+      outputTokens,
+      cachedTokens,
+      cacheWriteTokens,
+      cacheReported,
+      usageKeys,
+      anthropicUsage,
+    } = extractPascalUsage(outcome.response, null, outcome.outputText);
     state.recordProjectTurnStats(origin, apiKeyHash, projectId, sessionKey, inputTokens);
 
     const finalBlocks = [];
@@ -1439,7 +1451,6 @@ async function handleArchitectResponses({
       : outcome.response?.status === "incomplete"
         ? "max_tokens"
         : "end_turn";
-    const anthropicUsage = buildAnthropicUsage(inputTokens, outputTokens, cachedTokens);
 
     state.log("info", "Pascal /api/v1/responses turn completed", {
       respId: outcome.respId,
@@ -1447,6 +1458,9 @@ async function handleArchitectResponses({
       status: outcome.response?.status || "completed",
       inputTokens,
       cachedTokens,
+      ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
+      cacheReported,
+      usageKeys,
       outputTokens,
       stopReason,
       deltaMode: Boolean(usePreviousId),
