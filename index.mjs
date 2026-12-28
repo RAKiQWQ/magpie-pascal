@@ -1,4 +1,4 @@
-import { createPascalFetch } from "./src/handler.mjs";
+import { createPascalFetch, materializeImageBlocks } from "./src/handler.mjs";
 import {
   ALL_MODELS,
   ANTHROPIC_NPM,
@@ -22,6 +22,7 @@ import {
   listPascalScenes,
   parseMcpRpcPayload,
   PascalRuntimeState,
+  uploadPascalAsset,
   uploadPascalContextAsset,
 } from "./src/pascal-client.mjs";
 import {
@@ -150,6 +151,10 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
       true,
     ),
     showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_SHOW_ALL_MODELS, false),
+    maxImagesPerRequest: Math.min(
+      16,
+      parseNumberOption(opts.maxImagesPerRequest, env.PASCAL_MAX_IMAGES, 12, 1),
+    ),
     pollIntervalMs: parseNumberOption(opts.pollIntervalMs, undefined, 700, 1),
     pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 3000, 1),
     busyRetryMs: parseNumberOption(opts.busyRetryMs, undefined, 3000, 1),
@@ -185,6 +190,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
         "intercept_auto_mode_classifier",
         defaults.interceptAutoModeClassifier,
       ),
+      maxImagesPerRequest: defaults.maxImagesPerRequest,
       pollIntervalMs: defaults.pollIntervalMs,
       pingIntervalMs: defaults.pingIntervalMs,
       busyRetryMs: defaults.busyRetryMs,
@@ -494,10 +500,12 @@ export const _internal = {
   resolveTargetEngine,
   PascalRuntimeState,
   createPascalFetch,
+  materializeImageBlocks,
   listPascalScenes,
   createPascalProject,
   extractWorkspaceIdFromScene,
   parseMcpRpcPayload,
+  uploadPascalAsset,
   uploadPascalContextAsset,
   deletePascalContextAsset,
   cancelPascalRun,

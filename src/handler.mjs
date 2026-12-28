@@ -5,6 +5,7 @@ import {
   deletePascalContextAsset,
   makePascalHttpError,
   sleep,
+  uploadPascalAsset,
   uploadPascalContextAsset,
 } from "./pascal-client.mjs";
 import {
@@ -39,6 +40,164 @@ import {
   sha256,
   syntheticAnthropicResponse,
 } from "./protocol.mjs";
+
+const MAX_IMAGES_PER_REQUEST = 12;
+const IMAGE_ASSET_TTL_MS = 6 * 60 * 60 * 1000;
+const IMAGE_EXTENSIONS = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
+function clampMaxImages(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return MAX_IMAGES_PER_REQUEST;
+  return Math.min(16, Math.floor(n));
+}
+
+function pruneImageAssets(state, upstreamFetch, now = Date.now()) {
+  const cutoff = now - IMAGE_ASSET_TTL_MS;
+  for (const [key, entry] of state.imageAssetCache) {
+    if (!entry.id || entry.lastUsedAt >= cutoff) continue;
+    state.imageAssetCache.delete(key);
+    void deletePascalContextAsset(
+      entry.origin,
+      entry.apiKey,
+      entry.projectId,
+      entry.id,
+      state.log,
+      upstreamFetch,
+    );
+  }
+}
+
+// Claude Code resends every image on every turn, so uploads are cached by content hash.
+async function getImageAsset({
+  origin,
+  apiKey,
+  apiKeyHash,
+  projectId,
+  source,
+  state,
+  upstreamFetch,
+}) {
+  if (source?.type !== "base64" || !source.data) {
+    throw new Error(`unsupported image source "${source?.type || "none"}"`);
+  }
+  const mimeType = source.media_type || "image/png";
+  const ext = IMAGE_EXTENSIONS[mimeType];
+  if (!ext) throw new Error(`unsupported image type "${mimeType}"`);
+
+  const hash = sha256(source.data);
+  const key = `${origin}|${apiKeyHash}|${projectId}|${hash}`;
+  let entry = state.imageAssetCache.get(key);
+  if (!entry) {
+    const created = {
+      origin,
+      apiKey,
+      projectId,
+      id: null,
+      lastUsedAt: Date.now(),
+      upload: null,
+    };
+    const uploadPromise = uploadPascalAsset(
+      origin,
+      apiKey,
+      projectId,
+      {
+        buf: Buffer.from(source.data, "base64"),
+        fileName: `pascal2cc-img-${hash}.${ext}`,
+        mimeType,
+        type: "image",
+      },
+      AbortSignal.timeout(60000),
+      upstreamFetch,
+    );
+    created.upload = uploadPromise.then(
+      (asset) => {
+        created.id = asset.id;
+        state.log("info", "Uploaded image as Pascal project asset", {
+          assetId: asset.id,
+          projectId,
+          mimeType,
+          bytes: asset.bytes,
+        });
+        return asset;
+      },
+      (err) => {
+        if (state.imageAssetCache.get(key) === created) state.imageAssetCache.delete(key);
+        throw err;
+      },
+    );
+    state.imageAssetCache.set(key, created);
+    entry = created;
+  }
+  entry.lastUsedAt = Date.now();
+  const asset = await entry.upload;
+  return { id: asset.id, bytes: asset.bytes, mimeType };
+}
+
+// Pascal events and inputs are text only. Image blocks (Read on a picture, screenshots, pasted
+// images) are uploaded as project assets and replaced in place by a marker that the model opens
+// with read_project_asset. Returns the asset ids of the newest message's images.
+export async function materializeImageBlocks(messages, opts = {}) {
+  const {
+    origin,
+    apiKey,
+    apiKeyHash = sha256(apiKey || ""),
+    projectId,
+    state,
+    upstreamFetch = globalThis.fetch,
+    maxImages = MAX_IMAGES_PER_REQUEST,
+  } = opts;
+  const msgs = Array.isArray(messages) ? messages : [];
+  const slots = [];
+  const collect = (content, msgIdx) => {
+    if (!Array.isArray(content)) return;
+    content.forEach((block, i) => {
+      if (block?.type === "image") {
+        slots.push({ content, i, msgIdx, source: block.source || {} });
+      } else if (block?.type === "tool_result") {
+        collect(block.content, msgIdx);
+      }
+    });
+  };
+  msgs.forEach((m, msgIdx) => collect(m?.content, msgIdx));
+  pruneImageAssets(state, upstreamFetch);
+  if (slots.length === 0) return [];
+
+  const limit = clampMaxImages(maxImages);
+  const newestIdx = msgs.findLastIndex((m) => m?.role !== "system");
+  const firstKept = slots.length - limit;
+  const newestIds = await Promise.all(
+    slots.map(async ({ content, i, msgIdx, source }, n) => {
+      let id = null;
+      let text = "[image: older picture not forwarded; Read the file again if it is needed]";
+      if (n >= firstKept) {
+        try {
+          const asset = await getImageAsset({
+            origin,
+            apiKey,
+            apiKeyHash,
+            projectId,
+            source,
+            state,
+            upstreamFetch,
+          });
+          id = asset.id;
+          text = `[image ${id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`;
+        } catch (err) {
+          state.log("warn", "Failed to forward image to Pascal", { error: err.message });
+          text = `[image could not be forwarded: ${err.message}]`;
+        }
+      }
+      content[i] = { type: "text", text };
+      return msgIdx === newestIdx ? id : null;
+    }),
+  );
+  return [...new Set(newestIds.filter(Boolean))];
+}
 
 function safeDecodeHeader(val) {
   if (!val) return "";
@@ -194,6 +353,14 @@ async function handleAutomationModelRun({
   );
   const hasTools = allowedToolNames.size > 0;
   const kind = hasTools ? "agent" : "chat";
+  const imageAssetIds = await materializeImageBlocks(Array.isArray(body.messages) ? body.messages : [], {
+    origin,
+    apiKey,
+    projectId,
+    state,
+    upstreamFetch,
+    maxImages: settings.maxImagesPerRequest,
+  });
   const instructions = buildTrustedInstructions(body, settings.enableAssetOverflow);
   const isStream = Boolean(body.stream);
   const eff = target.effort || "medium";
@@ -260,6 +427,10 @@ async function handleAutomationModelRun({
   const slotKey = `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${target.modelId}|${eff}`;
 
   async function triggerRun(eventObj) {
+    if (imageAssetIds.length > 0) {
+      eventObj.data.imageAssets = imageAssetIds;
+      eventObj.data.task = `First open every event.data.imageAssets id with read_project_asset. ${eventObj.data.task || ""}`.trim();
+    }
     let slot = state.activeSlotMap.get(slotKey) || 1;
     let startResp = null;
     let startText = "";
@@ -547,8 +718,10 @@ async function handleAutomationModelRun({
     const endsWithToolResult = hasTools && messageHasToolResult(chatOnlyMsgs[chatOnlyMsgs.length - 1]);
 
     const needsEscalationRetry = (out, pr) => {
-      if (pr.hasToolUse || pr.parsedMode === "final") return false;
       const inTok = out.resultObj?.usage?.input_tokens ?? 0;
+      // Stage-1 replies (< 18K input tokens) never open images, whatever they answered
+      if (imageAssetIds.length > 0 && inTok > 0 && inTok < 18000) return true;
+      if (pr.hasToolUse || pr.parsedMode === "final") return false;
       const txt = out.outputText || "";
       if (looksLikePascalSceneRefusal(txt)) return true;
       if (hasTools && looksLikePascalCannedGreeting(txt)) return true;
@@ -872,6 +1045,16 @@ async function handleArchitectResponses({
 
   const projectId = resolvedProj.projectId;
   const projectName = resolvedProj.projectName;
+
+  // After project rotation (assets are per project) and before prefix hashing (markers are part of the text)
+  await materializeImageBlocks(chatMsgs, {
+    origin,
+    apiKey,
+    projectId,
+    state,
+    upstreamFetch,
+    maxImages: settings.maxImagesPerRequest,
+  });
 
   const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${sessionKey}`;
   const cachedThread = state.responsesThreadCache.get(threadKey);

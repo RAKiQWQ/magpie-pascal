@@ -286,7 +286,7 @@ export function configModel(m) {
     limit: { context: m.context, output: m.output },
     reasoning: Boolean(m.reasoning),
     tool_call: true,
-    modalities: { input: ["text"], output: ["text"] },
+    modalities: { input: ["text", "image"], output: ["text"] },
     ...(variants ? { variants } : {}),
     ...(m.tag ? { tag: m.tag } : {}),
   };
@@ -307,9 +307,9 @@ export function runtimeModel(m, apiUrl) {
     capabilities: {
       temperature: true,
       reasoning: Boolean(m.reasoning),
-      attachment: false,
+      attachment: true,
       toolcall: true,
-      input: { text: true, audio: false, image: false, video: false, pdf: false },
+      input: { text: true, audio: false, image: true, video: false, pdf: false },
       output: { text: true, audio: false, image: false, video: false, pdf: false },
     },
     variants,

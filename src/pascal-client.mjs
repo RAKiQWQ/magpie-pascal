@@ -181,17 +181,14 @@ export async function createPascalProject(origin, apiKey, projectName, signal, u
   return projectId;
 }
 
-export async function uploadPascalContextAsset(
+export async function uploadPascalAsset(
   origin,
   apiKey,
   projectId,
-  textContent,
+  { buf, fileName, mimeType = "text/plain", type = "document" },
   signal,
   upstreamFetch = globalThis.fetch,
 ) {
-  const buf = Buffer.from(textContent, "utf8");
-  const fileName = `pascal2cc-ctx-${Date.now().toString(36)}-${randomHex(4)}.txt`;
-
   const prepResp = await upstreamFetch(
     `${origin}/api/projects/${encodeURIComponent(projectId)}/files/uploads`,
     {
@@ -202,9 +199,9 @@ export async function uploadPascalContextAsset(
       },
       body: JSON.stringify({
         name: fileName,
-        mimeType: "text/plain",
+        mimeType,
         size: buf.length,
-        type: "document",
+        type,
       }),
       signal,
     },
@@ -220,7 +217,7 @@ export async function uploadPascalContextAsset(
 
   const putResp = await upstreamFetch(prep.signedUrl, {
     method: "PUT",
-    headers: { "Content-Type": "text/plain" },
+    headers: { "Content-Type": mimeType },
     body: buf,
     signal,
   });
@@ -241,9 +238,9 @@ export async function uploadPascalContextAsset(
         id: prep.id,
         storageKey: prep.storageKey,
         name: fileName,
-        mimeType: "text/plain",
+        mimeType,
         size: buf.length,
-        type: "document",
+        type,
       }),
       signal,
     },
@@ -254,6 +251,26 @@ export async function uploadPascalContextAsset(
   }
 
   return { id: prep.id, name: fileName, bytes: buf.length };
+}
+
+export async function uploadPascalContextAsset(
+  origin,
+  apiKey,
+  projectId,
+  textContent,
+  signal,
+  upstreamFetch = globalThis.fetch,
+) {
+  const buf = Buffer.from(textContent, "utf8");
+  const fileName = `pascal2cc-ctx-${Date.now().toString(36)}-${randomHex(4)}.txt`;
+  return uploadPascalAsset(
+    origin,
+    apiKey,
+    projectId,
+    { buf, fileName, mimeType: "text/plain", type: "document" },
+    signal,
+    upstreamFetch,
+  );
 }
 
 export async function deletePascalContextAsset(
@@ -406,6 +423,8 @@ export class PascalRuntimeState {
     this.sessionProjectPinMap = new Map();
     // key: `${origin}|${apiKeyHash}|rotate|${workspacePath}|${sessionKey}` -> Promise<entry>
     this.projectRotationInFlight = new Map();
+    // key: `${origin}|${apiKeyHash}|${projectId}|${imageHash}` -> { origin, apiKey, projectId, id, lastUsedAt, upload }
+    this.imageAssetCache = new Map();
     // Active tasks for graceful shutdown cancellation
     this.inFlightTasks = new Set();
   }

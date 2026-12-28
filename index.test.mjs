@@ -92,6 +92,10 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(Object.keys(p.models).length, 6);
   assert.ok(p.models["claude-opus-5-6"]);
   assert.ok(p.models["claude-opus-5-6-architect-pro"]);
+  assert.deepEqual(p.models["claude-opus-5-6"].modalities, {
+    input: ["text", "image"],
+    output: ["text"],
+  });
 
   assert.equal(hooks.auth.provider, "pascal");
   assert.equal(hooks.auth.keysUrl, "https://editor.pascal.app/settings");
@@ -107,6 +111,8 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
   assert.equal(Object.keys(modelsOff).length, 6);
   assert.equal(modelsOff["claude-opus-5-6"].api.npm, "@ai-sdk/anthropic");
+  assert.equal(modelsOff["claude-opus-5-6"].capabilities.attachment, true);
+  assert.equal(modelsOff["claude-opus-5-6"].capabilities.input.image, true);
 
   // show_all_models on -> 24 models
   const hooksAll = await PascalAuthPlugin({
@@ -851,6 +857,225 @@ test("extractPascalUsage handles OpenAI, Anthropic, run-level, and unreported ca
     output_tokens: 2900,
     magpie_cache_unknown: true,
   });
+});
+
+test("Image input: uploads image blocks as Pascal project assets, injects read_project_asset markers, caches, and retries Stage-1 short-circuits", async () => {
+  const uploads = [];
+  const triggers = [];
+  const createdInstructions = [];
+  let assetCounter = 0;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "project_img", ownerId: "user_1", name: "cc:img" }] });
+    }
+    if (u.includes("/files/uploads") && method === "POST") {
+      const body = JSON.parse(init.body);
+      assetCounter += 1;
+      const id = `asset_img_${assetCounter}`;
+      uploads.push({ phase: "prepare", id, body });
+      return Response.json({
+        id,
+        signedUrl: `https://storage.example/upload/${id}`,
+        storageKey: `k/${id}`,
+      });
+    }
+    if (u.startsWith("https://storage.example/upload/") && method === "PUT") {
+      uploads.push({
+        phase: "put",
+        url: u,
+        contentType: new Headers(init.headers).get("content-type"),
+        bytes: init.body?.length,
+      });
+      return new Response("", { status: 200 });
+    }
+    if (u.includes("/files/uploads") && method === "PUT") {
+      const body = JSON.parse(init.body);
+      uploads.push({ phase: "register", id: body.id, body });
+      return Response.json({ ok: true });
+    }
+    if (u.includes("/api/workspace/automations") && method === "GET") {
+      return Response.json({ automations: [] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "POST") {
+      const payload = JSON.parse(init.body);
+      if (payload.command.action === "create") {
+        createdInstructions.push(payload.command.specification.instructions);
+        return Response.json({ automation: { id: "auto_img", revision: 1 } });
+      }
+      if (payload.command.action === "trigger") {
+        triggers.push(payload.command.event);
+        return Response.json({ runId: `run_img_${triggers.length}` });
+      }
+    }
+    if (u.includes("/api/project-runs/")) {
+      const n = Number((u.match(/run_img_(\d+)/) || [])[1]);
+      // First attempt is a Stage-1 short-circuit that answers without opening the image (< 18K input tokens)
+      if (n === 1) {
+        return Response.json({
+          run: {
+            id: "run_img_1",
+            status: "completed",
+            result: {
+              output_text: "I cannot see any image in this text conversation.",
+              usage: { input_tokens: 900, output_tokens: 12 },
+            },
+          },
+        });
+      }
+      return Response.json({
+        run: {
+          id: `run_img_${n}`,
+          status: "completed",
+          result: {
+            output_text: "绿, 蓝, 橙",
+            usage: { input_tokens: 25000, output_tokens: 20 },
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        asset_overflow: true,
+        auto_project_per_workspace: true,
+        rotate_project_on_compact: true,
+        intercept_auto_mode_classifier: true,
+      }),
+    },
+    { _fetch: mockFetch, pollIntervalMs: 5, pingIntervalMs: 5 },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_img_test_key" }));
+  const pngBase64 = "iVBORw0KGgo=";
+  const makeRequestBody = () =>
+    JSON.stringify({
+      model: "claude-sonnet-5-6",
+      stream: false,
+      tools: [
+        {
+          name: "Read",
+          description: "Read a file from disk including images",
+          input_schema: { properties: { file_path: { type: "string" } }, required: ["file_path"] },
+        },
+      ],
+      messages: [
+        { role: "user", content: "What colors are in this picture?" },
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "Reading" },
+            {
+              type: "tool_use",
+              id: "toolu_read_1",
+              name: "Read",
+              input: { file_path: "/tmp/pic.png" },
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "toolu_read_1",
+              content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } }],
+            },
+          ],
+        },
+      ],
+    });
+
+  const send = () =>
+    loaded.fetch("https://editor.pascal.app/v1/messages", {
+      method: "POST",
+      headers: { "x-magpie-work-dir": encodeURIComponent("/tmp/img-demo") },
+      body: makeRequestBody(),
+    });
+
+  const res = await send();
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(json.content[0].text, "绿, 蓝, 橙");
+
+  // One image uploaded as an image asset (prepare -> PUT bytes -> register)
+  assert.equal(uploads.length, 3);
+  assert.equal(uploads[0].phase, "prepare");
+  assert.equal(uploads[0].body.type, "image");
+  assert.equal(uploads[0].body.mimeType, "image/png");
+  assert.match(uploads[0].body.name, /^pascal2cc-img-[0-9a-f]+\.png$/);
+  assert.equal(uploads[1].phase, "put");
+  assert.equal(uploads[1].contentType, "image/png");
+  assert.equal(uploads[1].url, "https://storage.example/upload/asset_img_1");
+  assert.equal(uploads[2].phase, "register");
+  assert.equal(uploads[2].body.type, "image");
+  assert.equal(uploads[2].body.mimeType, "image/png");
+
+  // First trigger was answered in Stage-1 (<18K input tokens), so it must retry even though it "finalized"
+  assert.equal(triggers.length, 2);
+  for (const event of triggers) {
+    assert.deepEqual(event.data.imageAssets, ["asset_img_1"]);
+    assert.match(event.data.task, /^First open every event\.data\.imageAssets id with read_project_asset\./);
+    const newest = event.data.dialogue[event.data.dialogue.length - 1];
+    assert.match(newest.content, /\[image asset_img_1 \(image\/png, \d+ KB\): open with read_project_asset\]/);
+  }
+  assert.equal(createdInstructions.length, 1);
+  assert.match(createdInstructions[0], /- IMAGES: `\[image asset_\.\.\.\]`/);
+  assert.match(createdInstructions[0], /read_project_asset`, for `event\.data\.contextAsset` and for images/);
+
+  // Second request with the same image reuses the cached asset without uploading again
+  const res2 = await send();
+  assert.equal(res2.status, 200);
+  assert.equal(uploads.length, 3);
+  assert.equal(triggers.length, 3);
+  assert.deepEqual(triggers[2].data.imageAssets, ["asset_img_1"]);
+});
+
+test("materializeImageBlocks caps forwarded images and marks older ones", async () => {
+  const state = { log: () => {}, imageAssetCache: new Map() };
+  let uploads = 0;
+  const fetchMock = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (u.endsWith("/files/uploads") && method === "POST") {
+      uploads += 1;
+      return Response.json({
+        id: `asset_cap_${uploads}`,
+        signedUrl: `https://storage.example/u/${uploads}`,
+        storageKey: `k/${uploads}`,
+      });
+    }
+    if (u.startsWith("https://storage.example/u/") && method === "PUT") {
+      return new Response("", { status: 200 });
+    }
+    if (u.endsWith("/files/uploads") && method === "PUT") {
+      return Response.json({ ok: true });
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+  const img = (data) => ({
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data },
+  });
+  const messages = [{ role: "user", content: [img("aaa"), img("bbb"), img("ccc")] }];
+  const ids = await _internal.materializeImageBlocks(messages, {
+    origin: "https://editor.pascal.app",
+    apiKey: "sk_live_cap",
+    projectId: "project_cap",
+    state,
+    upstreamFetch: fetchMock,
+    maxImages: 2,
+  });
+  assert.deepEqual(ids, ["asset_cap_1", "asset_cap_2"]);
+  assert.equal(uploads, 2);
+  assert.match(messages[0].content[0].text, /older picture not forwarded/);
+  assert.match(messages[0].content[1].text, /\[image asset_cap_1 \(image\/png/);
+  assert.match(messages[0].content[2].text, /\[image asset_cap_2 \(image\/png/);
 });
 
 

@@ -18,6 +18,7 @@
 - **多账号池安全隔离**：工作区、默认项目、Automation 槽位与 Responses 线程缓存均按 API Key 隔离，可直接配置多个 Pascal 账号做负载均衡与 Failover。
 - **工作区隔离与自动轮换**：根据 Magpie 的 `X-Magpie-Work-Dir` 或系统提示中的工作目录自动查找/创建私有 Pascal 项目（`cc:<项目名>`）；检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2` / `-r3` 新线程。
 - **本地工具协议桥接**：自动压缩注入客户端工具目录，将 JSON 决策（及 `<tool_call>` 回退格式）还原为标准 Anthropic `tool_use` 块。
+- **图片输入（读图 / 粘贴图片）**：支持 PNG、JPEG、GIF、WebP。图片块会自动上传为对应的 Pascal 项目临时资产，并在对话中替换为 `[image asset_...]` 标记，由模型调用 `read_project_asset` 查看；每次请求最多转发最近 12 张图片（可用 `maxImagesPerRequest` / `PASCAL_MAX_IMAGES` 调整为 1–16），带新图片的请求若被 Pascal Stage-1 短路会自动重试。上传按内容哈希去重缓存，超过 6 小时未使用的图片会在后续请求时自动从项目删除（桥接重启前上传的旧图片不会自动清理）。
 - **内部辅助请求本地放行**：默认本地响应 Claude Code 的 Auto Mode 分类器、提示建议、话题分类与标题生成请求，节省 Pascal 积分。
 - **断连自动取消**：客户端取消请求时自动通知 Pascal 取消运行中的任务，避免后台继续扣费。
 
@@ -99,7 +100,8 @@ magpie plugin options magpie-pascal '{
   "maxContextChars": 2800000,
   "fullRecentToolTurns": 3,
   "autoProjectPrefix": "cc:",
-  "rotateProjectTokens": 260000
+  "rotateProjectTokens": 260000,
+  "maxImagesPerRequest": 12
 }'
 ```
 
