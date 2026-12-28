@@ -1,0 +1,794 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+import * as entryMod from "./opencode.mjs";
+import { PascalAuthPlugin, _internal } from "./index.mjs";
+
+const __dir = dirname(fileURLToPath(import.meta.url));
+
+function makeSseStream(events) {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const ev of events) {
+        if (typeof ev === "string") {
+          controller.enqueue(encoder.encode(ev));
+        } else {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+        }
+      }
+      controller.close();
+    },
+  });
+}
+
+async function parseAnthropicSse(response) {
+  const text = await response.text();
+  const events = [];
+  for (const chunk of text.split("\n\n")) {
+    const lines = chunk.split("\n").filter(Boolean);
+    let event = null;
+    let data = null;
+    for (const line of lines) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      if (line.startsWith("data:")) {
+        try {
+          data = JSON.parse(line.slice(5).trim());
+        } catch {
+          data = line.slice(5).trim();
+        }
+      }
+    }
+    if (event || data !== null) events.push({ event, data });
+  }
+  return events;
+}
+
+function makeMockMagpie(optionMap = {}) {
+  return {
+    option(provider, key) {
+      assert.equal(provider, "pascal");
+      return optionMap[key] === true;
+    },
+  };
+}
+
+test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contract", async () => {
+  const pkg = JSON.parse(readFileSync(join(__dir, "package.json"), "utf8"));
+  assert.equal(pkg.name, "magpie-pascal");
+  assert.equal(pkg.type, "module");
+  assert.equal(pkg.main, "./opencode.mjs");
+  assert.match(pkg.magpie.icon, /^data:image\/svg\+xml;base64,/);
+  assert.ok(readFileSync(join(__dir, "LICENSE"), "utf8").includes("MIT License"));
+
+  // OpenCode 1.x requires entry module to export ONLY plugin functions
+  const exportedEntries = Object.entries(entryMod);
+  assert.ok(exportedEntries.length >= 1);
+  for (const [key, val] of exportedEntries) {
+    assert.equal(typeof val, "function", `opencode.mjs export ${key} must be a function`);
+  }
+
+  const hooks = await entryMod.PascalAuthPlugin({
+    client: { app: { log: async () => {} } },
+    magpie: makeMockMagpie({
+      asset_overflow: true,
+      auto_project_per_workspace: true,
+      rotate_project_on_compact: true,
+      intercept_auto_mode_classifier: true,
+      show_all_models: false,
+    }),
+  });
+
+  const cfg = { provider: {} };
+  await hooks.config(cfg);
+  const p = cfg.provider.pascal;
+  assert.ok(p);
+  assert.equal(p.npm, "@ai-sdk/anthropic");
+  assert.equal(p.website, "https://editor.pascal.app");
+  assert.equal(p.keysUrl, "https://editor.pascal.app/settings");
+  assert.equal(Object.keys(p.models).length, 6);
+  assert.ok(p.models["claude-opus-5-6"]);
+  assert.ok(p.models["claude-opus-5-6-architect-pro"]);
+
+  assert.equal(hooks.auth.provider, "pascal");
+  assert.equal(hooks.auth.keysUrl, "https://editor.pascal.app/settings");
+  assert.equal(typeof hooks.auth.loader, "function");
+  assert.equal(typeof hooks.auth.usage, "function");
+  assert.equal(hooks.auth.methods.length, 2);
+  assert.equal(hooks.auth.methods[0].type, "api");
+  assert.equal(hooks.auth.methods[1].type, "api");
+  assert.ok(hooks.auth.methods[1].prompts.some((pr) => pr.type === "password"));
+  assert.equal(typeof hooks.auth.methods[1].authorize, "function");
+
+  // show_all_models off -> 6 models
+  const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
+  assert.equal(Object.keys(modelsOff).length, 6);
+  assert.equal(modelsOff["claude-opus-5-6"].api.npm, "@ai-sdk/anthropic");
+
+  // show_all_models on -> 24 models
+  const hooksAll = await PascalAuthPlugin({
+    magpie: makeMockMagpie({ show_all_models: true }),
+  });
+  const modelsOn = await hooksAll.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
+  assert.equal(Object.keys(modelsOn).length, _internal.ALL_MODELS.length);
+  assert.ok(modelsOn["gpt-6-3-astra"]);
+  assert.ok(modelsOn["gemini-4-neon"]);
+  assert.ok(modelsOn["architect-medium"]);
+
+  // chat.headers propagates sessionID
+  const hdrOut = { headers: {} };
+  await hooks["chat.headers"]({ model: { providerID: "pascal" }, sessionID: "sess-123" }, hdrOut);
+  assert.equal(hdrOut.headers["x-pascal-session"], "sess-123");
+});
+
+test("protocol helpers: effort resolution, workspace extraction, housekeeping, and JSON decision parsing", () => {
+  // Effort resolution + x-magpie-effort header precedence
+  assert.deepEqual(_internal.resolveTargetEngine("claude-opus-5-6", {}, "max"), {
+    mode: "automation",
+    modelId: "claude-opus-5-6",
+    effort: "xhigh",
+  });
+  assert.deepEqual(_internal.resolveTargetEngine("claude-haiku-5-5[1m]", {}), {
+    mode: "automation",
+    modelId: "claude-sonnet-5-6",
+    effort: "low",
+  });
+  assert.deepEqual(_internal.resolveTargetEngine("claude-opus-5-6-architect-pro", {}), {
+    mode: "architect",
+    modelId: "architect-pro",
+  });
+  assert.deepEqual(_internal.resolveTargetEngine("deepseek-v4-pro@1m", { output_config: { effort: "high" } }), {
+    mode: "automation",
+    modelId: "deepseek-v4-pro",
+    effort: "high",
+  });
+
+  // Workspace extraction from system prompt and fallback x-magpie-work-dir
+  const wsFromSys = _internal.extractWorkspaceProjectInfo(
+    { system: "Primary working directory: /Users/dev/repos/my-app" },
+    "cc:",
+  );
+  assert.deepEqual(wsFromSys, {
+    workspacePath: "/Users/dev/repos/my-app",
+    slug: "my-app",
+    projectName: "cc:my-app",
+  });
+
+  const wsFromWorktree = _internal.extractWorkspaceProjectInfo(
+    {},
+    "cc:",
+    "D:\\Desktop\\my-repo\\.claude\\worktrees\\feat-auth",
+  );
+  assert.equal(wsFromWorktree.projectName, "cc:my-repo-feat-auth");
+
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "/tmp"), null);
+  assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:\\Users\\Alice"), null);
+
+  // Housekeeping detection
+  assert.deepEqual(
+    _internal.detectInternalHousekeeping({
+      stream: false,
+      system: "Respond with <block>no</block> if allowed.",
+      messages: [{ role: "user", content: "<transcript>ls</transcript>" }],
+    }),
+    { kind: "auto_mode_block_classifier", reply: "<block>no</block>" },
+  );
+  assert.equal(
+    _internal.detectInternalHousekeeping(
+      {
+        stream: false,
+        system: "Respond with <block>no</block> if allowed.",
+        messages: [{ role: "user", content: "<transcript>ls</transcript>" }],
+      },
+      false,
+    ),
+    null,
+  );
+  assert.deepEqual(
+    _internal.detectInternalHousekeeping({
+      stream: false,
+      system: "Output <severity>N</severity>.",
+      messages: [{ role: "user", content: "check" }],
+    }),
+    { kind: "auto_mode_severity_classifier", reply: "<severity>0</severity>" },
+  );
+  assert.equal(
+    _internal.detectInternalHousekeeping({
+      tools: [{ name: "Bash" }],
+      messages: [{ role: "user", content: "[SUGGESTION MODE: Suggest what the user might naturally type next]" }],
+    }).kind,
+    "prompt_suggestion",
+  );
+
+  // Agent output parsing (JSON decision + XML fallback)
+  const allowed = new Set(["Read", "Bash"]);
+  const toolsOut = _internal.parseAgentOutput(
+    '```json\n{"mode":"tools","note":"Inspecting file","calls":[{"name":"Read","input":{"file_path":"a.js"}},{"name":"Unknown","input":{}}]}\n```',
+    allowed,
+  );
+  assert.equal(toolsOut.hasToolUse, true);
+  assert.equal(toolsOut.parsedMode, "tools");
+  assert.equal(toolsOut.blocks.length, 2);
+  assert.equal(toolsOut.blocks[0].type, "text");
+  assert.equal(toolsOut.blocks[1].type, "tool_use");
+  assert.equal(toolsOut.blocks[1].name, "Read");
+
+  const finalOut = _internal.parseAgentOutput('{"mode":"final","text":"All done!"}', allowed);
+  assert.equal(finalOut.hasToolUse, false);
+  assert.equal(finalOut.parsedMode, "final");
+  assert.equal(finalOut.blocks[0].text, "All done!");
+
+  const xmlOut = _internal.parseAgentOutput(
+    'Running test\n<tool_call>{"name":"Bash","input":{"command":"npm test"}}</tool_call>',
+    allowed,
+  );
+  assert.equal(xmlOut.hasToolUse, true);
+  assert.equal(xmlOut.blocks[1].name, "Bash");
+});
+
+test("count_tokens, connectivity probe, and local housekeeping work via loader.fetch", async () => {
+  const calls = [];
+  const mockFetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "project_1", ownerId: "user_1", name: "Default" }] });
+    }
+    if (String(url).includes("/api/workspace/automations")) {
+      return Response.json({ automations: [] });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const hooks = await PascalAuthPlugin({}, { _fetch: mockFetch });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_abc123456789" }));
+
+  // count_tokens
+  const ctRes = await loaded.fetch("https://editor.pascal.app/v1/messages/count_tokens", {
+    method: "POST",
+    body: JSON.stringify({
+      system: "hello world",
+      messages: [{ role: "user", content: "12345678" }],
+    }),
+  });
+  assert.equal(ctRes.status, 200);
+  const ctData = await ctRes.json();
+  assert.ok(ctData.input_tokens >= 1);
+
+  // connectivity probe
+  const probeRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      max_tokens: 1,
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    }),
+  });
+  assert.equal(probeRes.status, 200);
+  const probeData = await probeRes.json();
+  assert.equal(probeData.content[0].text, "OK");
+  assert.equal(calls.length, 2);
+
+  // housekeeping intercepted locally without hitting Pascal
+  const hkRes = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-sonnet-5-6",
+      stream: true,
+      system: "Analyze if this message indicates a new conversation topic",
+      messages: [{ role: "user", content: "hello" }],
+    }),
+  });
+  assert.equal(hkRes.status, 200);
+  assert.equal(calls.length, 2);
+  const sse = await parseAnthropicSse(hkRes);
+  const textDelta = sse.find((e) => e.event === "content_block_delta")?.data?.delta?.text;
+  assert.deepEqual(JSON.parse(textDelta), { isNewTopic: false, title: null });
+});
+
+test("Saved Automation flow: 429 slot rotation, Stage-1 escalation retry, SSE output, and asset overflow cleanup", async () => {
+  let triggerCount = 0;
+  let pollCount = 0;
+  let uploadedAssetId = null;
+  let deletedAssetId = null;
+  const createdSlots = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "project_ws", ownerId: "user_1", name: "cc:demo" }] });
+    }
+    if (u.includes("/files/uploads") && method === "POST") {
+      uploadedAssetId = "asset_999";
+      return Response.json({
+        id: uploadedAssetId,
+        signedUrl: "https://storage.example/upload/asset_999",
+        storageKey: "k/asset_999",
+      });
+    }
+    if (u === "https://storage.example/upload/asset_999" && method === "PUT") {
+      return new Response("", { status: 200 });
+    }
+    if (u.includes("/files/uploads") && method === "PUT") {
+      return Response.json({ ok: true });
+    }
+    if (u.includes("/files/asset_999") && method === "DELETE") {
+      deletedAssetId = "asset_999";
+      return new Response("", { status: 204 });
+    }
+    if (u.includes("/api/workspace/automations") && method === "GET") {
+      return Response.json({ automations: [] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "POST") {
+      const payload = JSON.parse(init.body);
+      if (payload.command.action === "create") {
+        createdSlots.push(payload.command.specification.name);
+        return Response.json({
+          automation: { id: `auto_${createdSlots.length}`, revision: 1 },
+        });
+      }
+      if (payload.command.action === "trigger") {
+        triggerCount += 1;
+        // First slot returns 429 to verify slot rotation
+        if (triggerCount === 1) {
+          return Response.json({ message: "hourly automation_limit" }, { status: 429 });
+        }
+        return Response.json({ runId: `run_${triggerCount}` });
+      }
+    }
+    if (u.includes("/api/project-runs/")) {
+      pollCount += 1;
+      // Run 2 triggers a Stage-1 3D scene refusal to verify self-healing escalation retry
+      if (u.endsWith("run_2")) {
+        return Response.json({
+          run: {
+            id: "run_2",
+            status: "completed",
+            result: {
+              output_text: "I am an architectural scene assistant and cannot access local files.",
+              usage: { input_tokens: 4000, output_tokens: 20 },
+            },
+          },
+        });
+      }
+      // Escalated Run 3 succeeds with a valid JSON tool decision + reasoning
+      return Response.json({
+        run: {
+          id: "run_3",
+          responseId: "resp_auto_3",
+          status: "completed",
+          result: {
+            output: [
+              { type: "reasoning", summary: [{ text: "Need to read README.md" }] },
+              {
+                type: "message",
+                content: [
+                  {
+                    text: JSON.stringify({
+                      mode: "tools",
+                      note: "Reading README.md",
+                      calls: [{ name: "Read", input: { file_path: "README.md" } }],
+                    }),
+                  },
+                ],
+              },
+            ],
+            usage: { input_tokens: 25000, output_tokens: 80 },
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        asset_overflow: true,
+        auto_project_per_workspace: true,
+        rotate_project_on_compact: true,
+        intercept_auto_mode_classifier: true,
+      }),
+    },
+    { _fetch: mockFetch, pollIntervalMs: 5, pingIntervalMs: 5 },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_auto_test_key" }));
+
+  // Send a >35 KB message to force asset overflow upload + cleanup
+  const bigPrompt = "Inspect this file:\n" + "x".repeat(36000);
+  const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-magpie-work-dir": encodeURIComponent("/Users/dev/demo"),
+      "x-magpie-effort": "max",
+    },
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      tools: [{ name: "Read", description: "Read file", input_schema: { properties: { file_path: { type: "string" } }, required: ["file_path"] } }],
+      messages: [{ role: "user", content: bigPrompt }],
+    }),
+  });
+
+  assert.equal(res.status, 200);
+  const events = await parseAnthropicSse(res);
+  assert.equal(events[0].event, "message_start");
+  assert.equal(createdSlots.length, 2);
+  assert.equal(createdSlots[0], "pascal2cc:agent:claude-opus-5-6:xhigh");
+  assert.equal(createdSlots[1], "pascal2cc:agent:claude-opus-5-6:xhigh:2");
+  assert.equal(uploadedAssetId, "asset_999");
+
+  // Allow microtask for fire-and-forget cleanup DELETE
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(deletedAssetId, "asset_999");
+
+  const thinkingDelta = events.find((e) => e.data?.delta?.type === "thinking_delta");
+  assert.equal(thinkingDelta.data.delta.thinking, "Need to read README.md");
+
+  const toolStart = events.find((e) => e.data?.content_block?.type === "tool_use");
+  assert.equal(toolStart.data.content_block.name, "Read");
+
+  const msgDelta = events.find((e) => e.event === "message_delta");
+  assert.equal(msgDelta.data.delta.stop_reason, "tool_use");
+  assert.equal(msgDelta.data.usage.input_tokens, 25000);
+  assert.equal(msgDelta.data.usage.output_tokens, 80);
+  assert.ok(pollCount >= 2);
+});
+
+test("Architect /api/v1/responses flow: live chat stream, previous_response_id delta, 404 replay, and /compact project rotation", async () => {
+  const responseCalls = [];
+  let createdProjectName = null;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (u.includes("/api/scenes")) {
+      const scenes = [{ id: "project_cc_app", ownerId: "user_1", name: "cc:app" }];
+      if (createdProjectName) {
+        scenes.push({ id: "project_cc_app_r2", ownerId: "user_1", name: createdProjectName });
+      }
+      return Response.json({ scenes });
+    }
+    if (u.includes("/api/mcp")) {
+      const rpc = JSON.parse(init.body);
+      if (rpc.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }), {
+          status: 200,
+          headers: { "mcp-session-id": "mcp-1" },
+        });
+      }
+      if (rpc.method === "notifications/initialized") {
+        return new Response("", { status: 200 });
+      }
+      if (rpc.method === "tools/call" && rpc.params?.name === "create_project") {
+        createdProjectName = rpc.params.arguments.name;
+        return Response.json({
+          jsonrpc: "2.0",
+          id: 2,
+          result: { structuredContent: { id: "project_cc_app_r2" } },
+        });
+      }
+    }
+    if (u.endsWith("/api/v1/responses") && method === "POST") {
+      const body = JSON.parse(init.body);
+      const projectHdr = new Headers(init.headers).get("x-pascal-project");
+      responseCalls.push({ body, projectHdr });
+
+      // Simulate expired previous_response_id on call #2 -> triggers full replay on call #3
+      if (responseCalls.length === 2 && body.previous_response_id === "resp_1") {
+        return Response.json(
+          { error: { code: "turn_not_found", message: "expired" } },
+          { status: 404 },
+        );
+      }
+
+      const id = `resp_${responseCalls.length}`;
+      const stream = makeSseStream([
+        { type: "response.created", response: { id } },
+        { type: "response.reasoning_summary_text.delta", delta: "Thinking..." },
+        { type: "response.output_text.delta", delta: "Hello " },
+        { type: "response.output_text.delta", delta: "world!" },
+        {
+          type: "response.completed",
+          response: {
+            id,
+            status: "completed",
+            output_text: "Hello world!",
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 25,
+              input_tokens_details: { cached_tokens: 400 },
+            },
+          },
+        },
+      ]);
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    throw new Error(`Unexpected request: ${method} ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin(
+    {
+      magpie: makeMockMagpie({
+        auto_project_per_workspace: true,
+        rotate_project_on_compact: true,
+      }),
+    },
+    { _fetch: mockFetch, busyRetryMs: 5, transient5xxMs: 5 },
+  );
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_arch_test_key" }));
+
+  // Turn 1 (streaming chat)
+  const r1 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-magpie-work-dir": encodeURIComponent("/Users/dev/app"),
+      "x-magpie-session": "s1",
+    },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-pro",
+      stream: true,
+      messages: [{ role: "user", content: "Hi" }],
+    }),
+  });
+  assert.equal(r1.status, 200);
+  const ev1 = await parseAnthropicSse(r1);
+  const textParts = ev1.filter((e) => e.data?.delta?.type === "text_delta").map((e) => e.data.delta.text).join("");
+  assert.equal(textParts, "Hello world!");
+  const md1 = ev1.find((e) => e.event === "message_delta");
+  // Cached tokens split cleanly out of input_tokens for Anthropic accounting
+  assert.equal(md1.data.usage.input_tokens, 600);
+  assert.equal(md1.data.usage.cache_read_input_tokens, 400);
+  assert.equal(responseCalls[0].projectHdr, "project_cc_app");
+  // architect-pro omits pascal_max_credits by default
+  assert.equal(responseCalls[0].body.metadata.pascal_max_credits, undefined);
+
+  // Turn 2: should attempt previous_response_id="resp_1", get 404, and automatically replay full context!
+  const r2 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-magpie-work-dir": encodeURIComponent("/Users/dev/app"),
+      "x-magpie-session": "s1",
+    },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-pro",
+      stream: false,
+      messages: [
+        { role: "user", content: "Hi" },
+        { role: "assistant", content: "Hello world!" },
+        { role: "user", content: "Next question" },
+      ],
+    }),
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(responseCalls[1].body.previous_response_id, "resp_1");
+  assert.equal(responseCalls[2].body.previous_response_id, undefined);
+  assert.match(responseCalls[2].body.input, /Next question/);
+
+  // Turn 3: Compacted continuation -> rotates to cc:app-r2!
+  const r3 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-magpie-work-dir": encodeURIComponent("/Users/dev/app"),
+      "x-magpie-session": "s1",
+    },
+    body: JSON.stringify({
+      model: "claude-opus-5-6-architect-high",
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: "This session is being continued from a previous conversation that ran out of context. Summary...",
+        },
+      ],
+    }),
+  });
+  assert.equal(r3.status, 200);
+  assert.equal(createdProjectName, "cc:app-r2");
+  assert.equal(responseCalls[3].projectHdr, "project_cc_app_r2");
+  // architect-high includes pascal_max_credits
+  assert.equal(responseCalls[3].body.metadata.pascal_max_credits, "300");
+});
+
+test("multi-account isolation, 401 sign-in expiry header, custom authorize, and auth.usage", async () => {
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const authHdr = new Headers(init.headers).get("authorization") || "";
+    if (authHdr === "Bearer sk_live_revoked") {
+      return Response.json({ error: { message: "Unauthorized" } }, { status: 401 });
+    }
+    if (u.includes("/api/scenes")) {
+      if (authHdr === "Bearer sk_live_acct_a") {
+        return Response.json({ scenes: [{ id: "proj_a", ownerId: "user_a", name: "Proj A" }] });
+      }
+      if (authHdr === "Bearer sk_live_acct_b") {
+        return Response.json({ scenes: [{ id: "proj_b", organizationId: "org_b", name: "Proj B" }] });
+      }
+    }
+    if (u.includes("/api/workspace/automations")) {
+      return Response.json({
+        automations: [{ specification: { name: "pascal2cc:agent:claude-opus-5-6:medium" } }],
+      });
+    }
+    throw new Error(`Unexpected: ${u} (${authHdr})`);
+  };
+
+  const hooks = await PascalAuthPlugin({}, { _fetch: mockFetch });
+
+  // Custom sign-in method verifies key and resolves workspace
+  const authRes = await hooks.auth.methods[1].authorize({ apiKey: "sk_live_acct_b" });
+  assert.equal(authRes.type, "success");
+  assert.equal(authRes.key, "sk_live_acct_b");
+  assert.equal(authRes.metadata.email, "organization:org_b");
+
+  // Revoked key fails authorize cleanly
+  const badAuth = await hooks.auth.methods[1].authorize({ apiKey: "sk_live_revoked" });
+  assert.equal(badAuth.type, "failed");
+
+  // auth.usage reports workspace & active slots without fabricating percentage
+  const usageA = await hooks.auth.usage(async () => ({ type: "api", key: "sk_live_acct_a" }));
+  assert.equal(usageA.user, "personal:user_a");
+  assert.equal(usageA.signIn, "renewed");
+  assert.equal(usageA.windows[0].used, undefined);
+  assert.match(usageA.windows[0].display, /1 project · 1 active slot/);
+
+  const usageB = await hooks.auth.usage(async () => ({ type: "api", key: "sk_live_acct_b" }));
+  assert.equal(usageB.user, "organization:org_b");
+
+  // auth.usage marks expired on 401
+  const usageBad = await hooks.auth.usage(async () => ({ type: "api", key: "sk_live_revoked" }));
+  assert.equal(usageBad.signIn, "expired");
+
+  // loader.fetch returns 401 + X-Magpie-Sign-In: expired on revoked key
+  const loadedBad = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_revoked" }));
+  const errRes = await loadedBad.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      messages: [{ role: "user", content: "Hello" }],
+    }),
+  });
+  assert.equal(errRes.status, 401);
+  assert.equal(errRes.headers.get("x-magpie-sign-in"), "expired");
+});
+
+test("aborting a streaming automation run cancels the upstream Pascal run", async () => {
+  let cancelledRunId = null;
+
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "proj_1", ownerId: "user_1", name: "Default" }] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "GET") {
+      return Response.json({ automations: [] });
+    }
+    if (u.includes("/api/workspace/automations") && method === "POST") {
+      const payload = JSON.parse(init.body);
+      if (payload.command.action === "create") {
+        return Response.json({ automation: { id: "auto_1", revision: 1 } });
+      }
+      if (payload.command.action === "trigger") {
+        return Response.json({ runId: "run_long_1" });
+      }
+      if (payload.command.action === "cancel") {
+        cancelledRunId = payload.command.id;
+        return Response.json({ ok: true });
+      }
+    }
+    if (u.includes("/api/project-runs/run_long_1")) {
+      return Response.json({ run: { id: "run_long_1", status: "running" } });
+    }
+    throw new Error(`Unexpected: ${method} ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin({}, { _fetch: mockFetch, pollIntervalMs: 15, pingIntervalMs: 15 });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_abort_test" }));
+
+  const ac = new AbortController();
+  const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    signal: ac.signal,
+    body: JSON.stringify({
+      model: "claude-opus-5-6",
+      stream: true,
+      messages: [{ role: "user", content: "Long task" }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+
+  ac.abort();
+  await reader.cancel().catch(() => {});
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(cancelledRunId, "run_long_1");
+});
+
+test("Request object input, ?beta=true query, and Architect 409 retry + agent scene-refusal recovery", async () => {
+  let archCalls = 0;
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("/api/scenes")) {
+      return Response.json({ scenes: [{ id: "proj_arch", ownerId: "u1", name: "Default" }] });
+    }
+    if (u.endsWith("/api/v1/responses")) {
+      archCalls += 1;
+      if (archCalls === 1) {
+        return Response.json(
+          { error: { code: "turn_in_progress", message: "busy", response_id: "resp_prev" } },
+          { status: 409 },
+        );
+      }
+      if (archCalls === 2) {
+        return new Response(
+          makeSseStream([
+            { type: "response.created", response: { id: "resp_refusal" } },
+            {
+              type: "response.completed",
+              response: {
+                id: "resp_refusal",
+                status: "completed",
+                output_text: "I cannot access your local repository files here; please use a coding assistant.",
+                usage: { input_tokens: 500, output_tokens: 20 },
+              },
+            },
+          ]),
+          { status: 200, headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(
+        makeSseStream([
+          { type: "response.created", response: { id: "resp_recovered" } },
+          {
+            type: "response.completed",
+            response: {
+              id: "resp_recovered",
+              status: "completed",
+              output_text: JSON.stringify({
+                mode: "tools",
+                note: "Checking git status",
+                calls: [{ name: "Bash", input: { command: "git status" } }],
+              }),
+              usage: { input_tokens: 700, output_tokens: 35 },
+            },
+          },
+        ]),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    }
+    throw new Error(`Unexpected: ${u}`);
+  };
+
+  const hooks = await PascalAuthPlugin({}, { _fetch: mockFetch, busyRetryMs: 5, transient5xxMs: 5 });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "sk_live_edge_test" }));
+
+  const reqObj = new Request("https://editor.pascal.app/v1/messages?beta=true", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "architect-high",
+      stream: false,
+      tools: [{ name: "Bash", description: "Run shell", input_schema: { properties: { command: { type: "string" } }, required: ["command"] } }],
+      messages: [{ role: "user", content: "Check git status" }],
+    }),
+  });
+
+  const res = await loaded.fetch(reqObj);
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(archCalls, 3);
+  assert.equal(data.stop_reason, "tool_use");
+  assert.equal(data.content.find((b) => b.type === "tool_use").name, "Bash");
+});
+

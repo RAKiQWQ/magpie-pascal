@@ -1,0 +1,54 @@
+{
+  "name": "magpie-pascal",
+  "version": "0.1.0",
+  "description": "Magpie & OpenCode provider plugin for Pascal Editor (Claude 5.6, Architect Pro/High, and Automations models)",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./opencode.mjs",
+    "./server": "./opencode.mjs"
+  },
+  "files": [
+    "opencode.mjs",
+    "index.mjs",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "pascal",
+    "claude",
+    "anthropic",
+    "provider"
+  ],
+  "license": "MIT",
+  "author": "hanpiye",
+  "homepage": "https://github.com/hanpiye/magpie-pascal#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanpiye/magpie-pascal.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hanpiye/magpie-pascal/issues"
+  },
+  "scripts": {
+    "test": "node --test index.test.mjs",
+    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/protocol.mjs && node --check src/pascal-client.mjs && node --check src/handler.mjs"
+  },
+  "magpie": {
+    "name": "Pascal",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzE4MTgxYiIvPjxwYXRoIGQ9Ik0xMCAyM1Y5aDcuNWE1IDUgMCAwIDEgMCAxMEgxNHY0aC00em00LThoMy41YTEuNSAxLjUgMCAwIDAgMC0zSDE0djN6IiBmaWxsPSIjZmFmYWZhIi8+PC9zdmc+",
+    "maxConcurrency": 4,
+    "summary": {
+      "en": "Use Pascal Editor (Claude 5.6, Architect Pro/High, and Automations models) in Magpie.",
+      "zh": "在 Magpie 中使用 Pascal Editor（Claude 5.6、Architect Pro/High 及 Automations 模型）。"
+    }
+  }
+}
