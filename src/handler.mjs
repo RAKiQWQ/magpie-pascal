@@ -1,3 +1,4 @@
+import { estimateAutomationContext, prepareAutomationContext } from "./automation-context.mjs";
 import { resolveTargetEngine } from "./models.mjs";
 import {
   cancelPascalResponse,
@@ -6,11 +7,10 @@ import {
   makePascalHttpError,
   sleep,
   uploadPascalAsset,
-  uploadPascalContextAsset,
 } from "./pascal-client.mjs";
 import {
+  MAX_EVENT_BYTES,
   anthropicErrorResponse,
-  buildAssetOverflowEvent,
   buildEventObject,
   buildFullContextBundle,
   buildResponsesInputSlice,
@@ -30,6 +30,7 @@ import {
   extractTextFromContent,
   extractWorkspaceContextLines,
   imageBatches,
+  jsonByteLength,
   isCompactedContinuation,
   isCompactionSummaryRequest,
   isConnectivityProbe,
@@ -159,6 +160,7 @@ export async function materializeImageBlocks(messages, opts = {}) {
     state,
     upstreamFetch = globalThis.fetch,
     maxImages = MAX_IMAGES_PER_REQUEST,
+    estimateOnly = false,
   } = opts;
   const msgs = Array.isArray(messages) ? messages : [];
   const slots = [];
@@ -173,7 +175,7 @@ export async function materializeImageBlocks(messages, opts = {}) {
     });
   };
   msgs.forEach((m, msgIdx) => collect(m?.content, msgIdx));
-  pruneImageAssets(state, upstreamFetch);
+  if (!estimateOnly) pruneImageAssets(state, upstreamFetch);
   if (slots.length === 0) return [];
 
   const limit = clampMaxImages(maxImages);
@@ -187,15 +189,13 @@ export async function materializeImageBlocks(messages, opts = {}) {
     const ids = await Promise.all(
       batch.map(async ({ content, i, msgIdx, source }) => {
         try {
-          const asset = await getImageAsset({
-            origin,
-            apiKey,
-            apiKeyHash,
-            projectId,
-            source,
-            state,
-            upstreamFetch,
-          });
+          const asset = estimateOnly
+            ? {
+                id: `asset_${sha256(source.data)}`,
+                mimeType: source.media_type || "image/png",
+                bytes: Buffer.byteLength(source.data || "", "base64"),
+              }
+            : await getImageAsset({ origin, apiKey, apiKeyHash, projectId, source, state, upstreamFetch });
           content[i] = {
             type: "text",
             text: `[image ${asset.id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB)]`,
@@ -258,18 +258,48 @@ function readRequestHeaders(input, init) {
   return h;
 }
 
-function handleCountTokens(body) {
-  const sys = extractSystemText(body.system);
-  const msgText = Array.isArray(body.messages)
-    ? body.messages.map((m) => extractTextFromContent(m.content)).join("\n")
-    : "";
-  return new Response(
-    JSON.stringify({ input_tokens: Math.max(1, Math.ceil((sys.length + msgText.length) / 4)) }),
-    {
-      status: 200,
-      headers: { "content-type": "application/json", "cache-control": "no-store" },
-    },
-  );
+function buildAutomationEvent(body, hasTools, settings, fallbackWorkDir, imageAssetIds, onOverflow) {
+  if (!settings.enableAssetOverflow) {
+    return buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
+  }
+  const bundle = buildFullContextBundle(body, hasTools, {
+    imageAssetIds,
+    maxContextChars: settings.maxContextChars,
+    fullRecentToolTurns: settings.fullRecentToolTurns,
+    fallbackWorkDir,
+  });
+  return bundle.needsOverflow ? onOverflow(bundle) : bundle.inlineEvent;
+}
+
+async function handleCountTokens(body, headers, getSettings) {
+  let chars;
+  if (resolveTargetEngine(body.model, body)?.mode === "automation") {
+    // Estimate the text a fresh Automation has to consume. Optional history
+    // reads, image inference and Pascal's own prompt are only known at runtime.
+    const settings = getSettings();
+    const hasTools = Array.isArray(body.tools) && body.tools.some(t => t?.name);
+    const workDir = safeDecodeHeader(headers.get("x-magpie-work-dir"));
+    try {
+      const ids = await materializeImageBlocks(body.messages, {
+        maxImages: settings.maxImagesPerRequest, estimateOnly: true,
+      });
+      const event = await buildAutomationEvent(body, hasTools, settings, workDir, ids,
+        bundle => estimateAutomationContext(bundle, hasTools));
+      chars = buildTrustedInstructions(body, settings.enableAssetOverflow).length +
+        JSON.stringify(event).length + (event.data.contextAsset?.totalChars ?? 0);
+    } catch (err) {
+      return anthropicErrorResponse(err.httpStatus || 400, "invalid_request_error", err.message);
+    }
+  } else {
+    const sys = extractSystemText(body.system);
+    const msgText = Array.isArray(body.messages)
+      ? body.messages.map(m => extractTextFromContent(m.content)).join("\n")
+      : "";
+    chars = sys.length + msgText.length;
+  }
+  return Response.json({ input_tokens: Math.max(1, Math.ceil(chars / 4)) }, {
+    headers: { "cache-control": "no-store" },
+  });
 }
 
 async function handleVerifyProbe({
@@ -695,62 +725,21 @@ async function handleAutomationModelRun({
     return { run, resultObj, outputText: outputText || "" };
   }
 
-  let uploadedAsset = null;
-  let overflowBundle = null;
-
+  const leases = [];
+  let completed = false;
   const cleanup = () => {
     state.inFlightTasks.delete(taskTracker);
     requestSignal?.removeEventListener("abort", onAbort);
-    if (uploadedAsset?.id) {
-      const assetId = uploadedAsset.id;
-      uploadedAsset = null;
-      void deletePascalContextAsset(origin, apiKey, projectId, assetId, state.log, upstreamFetch);
-    }
+    for (const release of leases.splice(0)) release(completed);
   };
 
-  // Pre-stream phase: build event, optionally upload overflow asset, and trigger the first run.
-  // Failing here returns a real non-2xx HTTP status so Magpie can fail over cleanly.
-  let initialTrigger;
+  let initialTrigger, initialEvent;
   try {
-    let initialEvent;
-    const bundle = settings.enableAssetOverflow
-      ? buildFullContextBundle(body, hasTools, {
-          imageAssetIds,
-          maxContextChars: settings.maxContextChars,
-          fullRecentToolTurns: settings.fullRecentToolTurns,
-          fallbackWorkDir,
-        })
-      : null;
-
-    if (bundle && !bundle.needsOverflow) {
-      initialEvent = bundle.inlineEvent;
-    } else if (bundle && bundle.needsOverflow) {
-      try {
-        uploadedAsset = await uploadPascalContextAsset(
-          origin,
-          apiKey,
-          projectId,
-          bundle.fullDoc,
-          controller.signal,
-          upstreamFetch,
-        );
-        overflowBundle = bundle;
-        initialEvent = buildAssetOverflowEvent(uploadedAsset, bundle, hasTools);
-        state.log("info", "Uploaded full context as temporary Pascal project asset (>32KB overflow)", {
-          assetId: uploadedAsset.id,
-          chars: bundle.fullDoc.length,
-          bytes: uploadedAsset.bytes,
-          chunks: bundle.offsets.length,
-        });
-      } catch (upErr) {
-        state.log("warn", "Context asset upload failed; falling back to 32KB inline packer", {
-          error: upErr.message,
-        });
-        initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
-      }
-    } else {
-      initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
-    }
+    initialEvent = await buildAutomationEvent(body, hasTools, settings, fallbackWorkDir, imageAssetIds,
+      bundle => prepareAutomationContext(bundle, {
+        origin, apiKey, projectId, scope: sha256(JSON.stringify([slotKey, magpieSession])),
+        hasTools, state, signal: controller.signal, upstreamFetch, leases, hasSession: Boolean(magpieSession),
+      }));
 
     initialTrigger = await triggerRun(initialEvent);
     if (!initialTrigger || controller.signal.aborted) {
@@ -804,12 +793,17 @@ async function handleAutomationModelRun({
         firstRunId: outcome.run?.id,
         firstInputTokens: outcome.resultObj?.usage?.input_tokens ?? 0,
       });
+      const retryEvent = {
+        ...initialEvent,
+        data: { ...initialEvent.data, task: initialEvent.data.task + " " + retryHints[rIdx] },
+      };
+      if (jsonByteLength(retryEvent) > MAX_EVENT_BYTES) {
+        // Keep the exact same dialogue and file references even at the byte limit.
+        retryEvent.data.task = "Follow specification.instructions. Return the required decision for this turn.";
+      }
+      if (jsonByteLength(retryEvent) > MAX_EVENT_BYTES) break;
       retried = true;
       if (onPing) onPing();
-      const retryEvent =
-        uploadedAsset && overflowBundle
-          ? buildAssetOverflowEvent(uploadedAsset, overflowBundle, hasTools, retryHints[rIdx])
-          : buildEventObject(body, hasTools, retryHints[rIdx], fallbackWorkDir, imageAssetIds);
       const retryTrig = await triggerRun(retryEvent);
       if (!retryTrig || controller.signal.aborted) break;
       const retryOutcome = await pollRun(retryTrig.runId, onPing);
@@ -854,6 +848,7 @@ async function handleAutomationModelRun({
       ...(retried ? { retried: true } : {}),
     });
 
+    completed = true;
     return {
       id: run.responseId || msgId,
       finalBlocks,
@@ -1904,7 +1899,7 @@ export function createPascalFetch({
     }
 
     if (pathname.endsWith("/messages/count_tokens")) {
-      return handleCountTokens(body);
+      return handleCountTokens(body, headers, getSettings);
     }
 
     if (!pathname.endsWith("/messages")) {

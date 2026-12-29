@@ -285,11 +285,11 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
           key: "asset_overflow",
           label: "1M context asset overflow",
           description:
-            "Upload context as a temporary Pascal project file when it exceeds 32 KB (supports up to ~1M tokens).",
+            "Above 32 KB, use Pascal project files for long inputs and on-demand history. Reusable files expire after 5 idle minutes.",
           default: defaults.enableAssetOverflow,
           labels: { zh: "1M 上下文临时文件溢出" },
           descriptions: {
-            zh: "上下文超过 32 KB 时自动通过临时 Pascal 项目文件传递完整对话（最高支持约 1M tokens）。",
+            zh: "超过 32 KB 时通过 Pascal 项目文件传递长输入，旧记录按需读取。可复用文件闲置 5 分钟后请求删除。",
           },
         },
         {

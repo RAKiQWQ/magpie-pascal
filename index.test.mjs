@@ -1573,3 +1573,241 @@ test("Flash stays on Flash, reuses the image upload and handles the live omissio
   assert.equal(uploads, 1);
   assert.equal(triggers, 2);
 });
+
+// Exercise the provider boundary, including upload bytes, webhook JSON and deletes.
+// Only the upstream Pascal service is simulated.
+async function heliumTransport(options = {}, beforePut) {
+  const events = [], documents = new Map(), deleted = [], specs = [];
+  let uploads = 0;
+  const hooks = await PascalAuthPlugin({}, {
+    origin: "https://pascal.invalid", workspaceId: "w", projectId: "p", autoProjectPerWorkspace: false,
+    ...options,
+    _fetch: async (url, init = {}) => {
+      if (url.endsWith("/files/uploads") && init.method === "POST") {
+        const id = "asset_" + String(++uploads).padStart(16, "0");
+        return Response.json({ id, storageKey: id, signedUrl: "https://storage.invalid/" + id });
+      }
+      if (url.startsWith("https://storage.invalid/")) {
+        await beforePut?.(init);
+        if (init.headers["Content-Type"] === "text/plain") documents.set(url.split("/").at(-1), init.body.toString());
+        return new Response(null);
+      }
+      if (init.method === "PUT") return Response.json({});
+      if (init.method === "DELETE") {
+        deleted.push(url.split("/").at(-1));
+        return new Response(null, { status: 204 });
+      }
+      if (url.includes("automations?")) return Response.json({ automations: [] });
+      if (url.endsWith("/api/workspace/automations")) {
+        const { command } = JSON.parse(init.body);
+        if (command.action === "create") return Response.json({ id: "auto_" + specs.push(command.specification) });
+        assert.equal(command.action, "trigger");
+        assert.ok(Buffer.byteLength(JSON.stringify(command.event)) <= 32200);
+        return Response.json({ runId: "run_" + events.push(command.event.data) });
+      }
+      if (url.includes("/project-runs/")) return Response.json({ run: { status: "completed", result: {
+        output_text: "OK", usage: { input_tokens: 7919, output_tokens: 2 },
+      } } });
+      throw new Error("Unexpected request " + url);
+    },
+  });
+  const send = async (messages, { session = "s", key = "test", projectId = "p", tools, count, signal } = {}) => {
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key, metadata: { projectId } }));
+    return loaded.fetch("https://pascal.invalid/v1/messages" + (count ? "/count_tokens" : ""), {
+      headers: { "x-magpie-effort": "low", "x-magpie-session": session }, signal,
+      body: JSON.stringify({ model: "pascal/gemini-helium", messages, tools }),
+    });
+  };
+  return { send, documents, events, specs, deleted, uploads: () => uploads };
+}
+
+test("Helium Low reuses a large first turn on follow-ups and invalidates edited or unrelated history", async () => {
+  const { send, events, documents, specs } = await heliumTransport();
+  const messages = [{ role: "user", content: "first " + "a".repeat(130000) + " tail" }];
+  assert.equal((await send(messages)).status, 200);
+  assert.deepEqual(specs[0].engine, { type: "model", modelId: "gemini-helium", effort: "low" });
+  const { id, offsets } = events[0].contextAsset;
+  assert.deepEqual(offsets, [0, 64000, 128000]);
+  assert.ok(documents.get(id).includes(messages[0].content));
+  messages.push({ role: "assistant", content: "next step" }, { role: "user", content: "继续" });
+  const result = await (await send(messages)).json();
+  assert.equal(result.usage.input_tokens, 7919);
+  assert.equal(result.usage.magpie_cache_unknown, true);
+  assert.equal(events[1].contextAsset, undefined);
+  assert.deepEqual(events[1].historyAssets, [{ id, from: 1, to: 1, chunkChars: 64000, lastOffset: 128000 }]);
+  assert.deepEqual(events[1].dialogue, messages.slice(1));
+  assert.equal(events[1].previousUserGoal, messages[0].content.slice(0, 400));
+  assert.equal(documents.size, 1);
+  for (const scope of [{ session: "another" }, { key: "second" }, { projectId: "other" }]) {
+    assert.equal((await send(messages, scope)).status, 200);
+    assert.notEqual(events.at(-1).historyAssets[0].id, id);
+  }
+  assert.equal(documents.size, 4);
+  messages[0].content = messages[0].content.replace("a", "b");
+  assert.equal((await send(messages)).status, 200);
+  assert.ok(documents.get(events.at(-1).historyAssets[0].id).includes(messages[0].content));
+  assert.equal(documents.size, 5);
+});
+
+test("Helium Low preserves every turn through page merges without requiring a history read on short questions", async () => {
+  const { send, events, documents, deleted } = await heliumTransport();
+  const messages = [];
+  for (let i = 0; i <= 110; i++) {
+    messages.push({ role: "user", content: i === 110 ? "继续" : "问题 " + i });
+    assert.equal((await send(messages)).status, 200);
+    const { historyAssets = [], dialogue, contextAsset } = events.at(-1);
+    assert.equal(contextAsset, undefined);
+    assert.ok(historyAssets.length <= 32);
+    const restored = [];
+    for (const { from, to, id } of historyAssets) {
+      assert.ok(!deleted.includes(id));
+      assert.equal(from, restored.length + 1);
+      const expected = messages.slice(from - 1, to);
+      assert.equal(documents.get(id), expected.map(({ role, content }, n) =>
+        `=== TURN ${from + n} (${role.toUpperCase()}) ===\n${content}\n\n`).join(""));
+      restored.push(...expected);
+    }
+    restored.push(...dialogue.slice(restored.length + dialogue.length - messages.length));
+    assert.deepEqual(restored, messages);
+    messages.push({ role: "assistant", content: "答复 " + i + "字".repeat(1000) });
+  }
+  assert.ok(events.at(-1).historyAssets.length > 1);
+  assert.ok([...documents.values()].reduce((s, v) => s + Buffer.byteLength(v), 0) < 500000);
+});
+
+test("Helium Low keeps adjacent new tool results and images intact, then reuses only the requested files", async () => {
+  const { send, documents, events } = await heliumTransport({ fullRecentToolTurns: 1 });
+  const tools = [{ name: "Read" }];
+  const messages = [
+    { role: "user", content: "old " + "L".repeat(100000) },
+    { role: "assistant", content: "Reading files" },
+    ...[1, 2, 3].map(n => ({ role: "user", content: [
+      { type: "tool_result", tool_use_id: "tool_" + n, content: String(n).repeat(32000) + "-EOF" },
+    ] })),
+    { role: "user", content: [picture(1), picture(2), { type: "text", text: "核对结果" }] },
+  ];
+  assert.equal((await send(messages, { tools })).status, 200);
+  const { historyAssets, contextAsset, imageAssets } = events[0];
+  assert.equal(historyAssets.length, 1);
+  assert.equal(imageAssets.length, 2);
+  assert.deepEqual(contextAsset.offsets, [0, 64000]);
+  const doc = documents.get(contextAsset.id);
+  for (const n of [1, 2, 3]) assert.ok(doc.includes(String(n).repeat(32000) + "-EOF"));
+  for (const id of imageAssets) assert.ok(doc.includes(id));
+  assert.match(doc, /核对结果/);
+  assert.doesNotMatch(doc, /LLLL|WORKFLOW_EXECUTION_CUE/);
+  messages.push({ role: "assistant", content: "已核对" }, { role: "user", content: "继续" });
+  assert.equal((await send(messages, { tools })).status, 200);
+  assert.equal(events[1].contextAsset, undefined);
+  assert.equal(events[1].imageAssets, undefined);
+  assert.deepEqual(events[1].historyAssets.map(p => p.id), [historyAssets[0].id, contextAsset.id]);
+  assert.equal(documents.size, 2);
+});
+
+test("Automation count_tokens follows the selected transport locally and still counts mandatory large inputs", async () => {
+  const first = { role: "user", content: "x".repeat(1600000) };
+  const history = [first, { role: "assistant", content: "continue here" }, { role: "user", content: "继续" }];
+  const transport = await heliumTransport();
+  const count = async messages => (await (await transport.send(messages, { count: true })).json()).input_tokens;
+  assert.ok(await count([first]) >= 400000);
+  assert.ok(await count(history) < 2000);
+  await count([...history, { role: "user", content: [picture(1)] }]);
+  assert.equal(transport.uploads(), 0);
+  assert.equal(transport.specs.length, 0);
+  assert.equal(transport.events.length, 0);
+  assert.equal((await transport.send(history)).status, 200);
+  const expected = Math.ceil((transport.specs[0].instructions.length +
+    JSON.stringify({ type: "workflow.step", data: transport.events[0] }).length) / 4);
+  assert.equal(await count(history), expected);
+
+  const inline = await heliumTransport({ enableAssetOverflow: false });
+  assert.equal((await inline.send(history)).status, 200);
+  assert.equal(inline.uploads(), 0);
+  const estimated = await (await inline.send(history, { count: true })).json();
+  assert.equal(estimated.input_tokens, Math.ceil((inline.specs[0].instructions.length +
+    JSON.stringify({ type: "workflow.step", data: inline.events[0] }).length) / 4));
+});
+
+test("Failed history uploads never start a truncated run, and over-limit current input fails before upload", async () => {
+  let fail = true;
+  const { send, events, uploads } = await heliumTransport({ maxContextChars: 60000 }, () => {
+    if (fail) throw new Error("storage down");
+  });
+  const messages = [{ role: "user", content: "a".repeat(48000) },
+    { role: "assistant", content: "next" }, { role: "user", content: "continue" }];
+  assert.equal((await send(messages)).status, 502);
+  assert.equal(events.length, 0);
+  fail = false;
+  assert.equal((await send(messages)).status, 200);
+  assert.equal(uploads(), 2);
+  messages.at(-1).content = "b".repeat(60000);
+  assert.equal((await send(messages)).status, 413);
+  assert.equal(events.length, 1);
+  assert.equal(uploads(), 2);
+});
+
+test("An explicit compaction reads all selected turns and releases the temporary document", async () => {
+  const { send, documents, deleted, events } = await heliumTransport({ maxContextChars: 80000 });
+  const messages = [
+    { role: "user", content: "original task" }, { role: "assistant", content: "x".repeat(90000) },
+    { role: "user", content: "y".repeat(70000) }, { role: "assistant", content: "final detail" },
+    { role: "user", content: "Your task is to create a detailed summary of the conversation so far." },
+  ];
+  assert.equal((await send(messages)).status, 200);
+  const asset = events[0].contextAsset;
+  assert.deepEqual(asset.offsets, [0, 64000]);
+  assert.match(documents.get(asset.id), /ORIGINAL USER GOAL.*\noriginal task/);
+  assert.match(documents.get(asset.id), /final detail/);
+  assert.deepEqual(deleted, [asset.id]);
+
+  // The 90k reply cannot fit in our 80k context budget. The original
+  // goal still needs to be available even if no file is required.
+  messages.splice(2, 3, { role: "user", content: "continue" });
+  assert.equal((await send(messages)).status, 200);
+  assert.equal(events[1].originalGoal, "original task");
+  assert.equal(events[1].contextAsset, undefined);
+  assert.equal(events[1].dialogue.at(-1).content, "continue");
+});
+
+test("Cancelling a shared upload leaves the other run intact and idle files expire after five minutes", async (t) => {
+  const timers = new Map();
+  const realTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms !== 300000) return realTimeout(fn, ms, ...args);
+    const timer = realTimeout(fn, ms, ...args);
+    timers.set(timer, fn);
+    return timer;
+  });
+  let finish, started;
+  const gate = new Promise(resolve => { finish = resolve; });
+  const pending = new Promise(resolve => { started = resolve; });
+  const { send, uploads, events, deleted } = await heliumTransport({}, async init => {
+    started();
+    await gate;
+    init.signal.throwIfAborted();
+  });
+  const messages = [{ role: "user", content: "x".repeat(40000) },
+    { role: "assistant", content: "reply" }, { role: "user", content: "next" }];
+  const controller = new AbortController();
+  const first = send(messages, { signal: controller.signal });
+  await pending;
+  const second = send(messages);
+  await new Promise(resolve => setImmediate(resolve));
+  controller.abort();
+  finish();
+  assert.equal((await first).status, 499);
+  assert.equal((await second).status, 200);
+  assert.equal(events.length, 1);
+  assert.equal(uploads(), 1);
+  assert.equal(deleted.length, 0);
+  assert.equal(timers.size, 1);
+  for (const [timer, expire] of timers) {
+    clearTimeout(timer);
+    expire();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(deleted, [events[0].historyAssets[0].id]);
+  assert.equal((await send(messages)).status, 200);
+  assert.equal(uploads(), 2);
+  assert.notEqual(events[1].historyAssets[0].id, deleted[0]);
+});

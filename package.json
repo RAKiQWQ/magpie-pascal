@@ -40,7 +40,7 @@
   },
   "scripts": {
     "test": "node --test index.test.mjs",
-    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/protocol.mjs && node --check src/pascal-client.mjs && node --check src/handler.mjs"
+    "check": "node --check opencode.mjs && node --check index.mjs && node --check src/models.mjs && node --check src/protocol.mjs && node --check src/pascal-client.mjs && node --check src/automation-context.mjs && node --check src/handler.mjs"
   },
   "magpie": {
     "name": "Pascal",

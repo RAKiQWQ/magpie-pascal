@@ -13,7 +13,7 @@
 - **双引擎路由（原生 Anthropic Messages 协议）**
   - **Saved Automations 引擎**：`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-fable-5-2`、`claude-haiku-5-5`（以及可选开启的 GPT 6 / Gemini 4 / Grok 4.7 / DeepSeek V4 / GLM 5.4 / Kimi K3.1 / Amazon Ergo 等全部 Pascal Automations 模型）。
     - 自动管理 Saved Automations（60 次/小时/槽位），遇 `429` 自动轮换槽位（默认 5 槽）。
-    - 上下文超过 32 KB 时自动通过临时 Pascal 项目文件传递完整对话（最高约 1M tokens），完成后自动删除临时文件。
+    - 对话超过 32 KB 时保留本轮内容和近期对话，较早的记录通过 Pascal 项目文件按需读取。
     - 检测到读图拒答或场景助手无法执行本地任务时，最多重试 2 次。输入 token 少不会触发重试。
   - **Architect Responses 引擎**：`claude-opus-5-6-architect-pro`、`claude-opus-5-6-architect-high`（以及 `architect-medium` / `architect-low`）。
     - 直连 `/api/v1/responses`，支持 `previous_response_id` 增量续传、实时流式输出、`turn_in_progress` 排队重试，遇到 `turn_not_found` 或 `previous_response_not_active` 时自动回放一次。
@@ -85,7 +85,7 @@ magpie provider test pascal
 
 | 开关 Key | 默认值 | 说明 |
 | --- | --- | --- |
-| `asset_overflow` | `true` | 超过 32 KB 时通过临时 Pascal 项目文件传递完整上下文（最高 ~1M tokens） |
+| `asset_overflow` | `true` | 超过 32 KB 时通过 Pascal 项目文件保留历史和过长的本轮内容。关闭后只发送能放进单次事件的内容，长消息可能被截断 |
 | `auto_project_per_workspace` | `true` | 按工作区目录自动查找/创建 `cc:<项目名>` 隔离会话与并发锁 |
 | `rotate_project_on_compact` | `true` | 检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2/-r3` |
 | `intercept_auto_mode_classifier` | `true` | 本地放行 Claude Code Auto Mode 分类器请求 |
@@ -109,6 +109,13 @@ magpie plugin options magpie-pascal '{
   "maxImagesPerRequest": 12
 }'
 ```
+
+### Saved Automations 长对话
+
+- **本轮内容** 包括上一次助手回复之后的所有相邻消息和工具结果。启用 `asset_overflow` 时，超过 32,200 字节的对话自动分开传输。插件尽量把本轮放在事件中，额外带上最多约 8 KB 的近期对话。若本轮仍放不下，插件会要求读取本轮文件的所有分块。显式请求压缩对话时会读取所选历史全文。
+- **旧记录** 按原有 `maxContextChars` 和 `fullRecentToolTurns` 配置选取。模型可按页读取需要的旧记录。同一账号、项目、模型、推理强度和会话中，插件按消息内容校验可复用的前缀。修改历史会使对应文件及后续文件失效。本轮单独超过字符上限时返回 413。文件上传失败会中止请求，避免发送残缺内容。
+- **文件保留** 可复用的对话文件位于 Pascal 项目中。最后一次使用结束后，插件等待 5 分钟再请求删除，也可能因缓存容量上限提前清理。进程提前退出或删除失败时，项目中可能留下以 `pascal2cc-ctx-` 开头的文件。
+- **用量** `/v1/messages/count_tokens` 在本地按新会话打包，按约 4 字符一个 token 估算指令、事件和必读文件。实际的历史索引长度、按需读取、图片处理和 Pascal 内部提示词会使结果不同。文件复用只减少重复上传，无法保证上游命中提示词缓存。实际用量以 Pascal 返回的 `usage` 为准。
 
 ### 图片分批和重试
 

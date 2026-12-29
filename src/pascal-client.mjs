@@ -283,13 +283,14 @@ export async function deletePascalContextAsset(
 ) {
   if (!assetId || !projectId) return;
   try {
-    await upstreamFetch(
+    const response = await upstreamFetch(
       `${origin}/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(assetId)}`,
       {
         method: "DELETE",
         headers: { Authorization: `Bearer ${apiKey}` },
       },
     );
+    if (!response.ok && response.status !== 404) throw new Error(`HTTP ${response.status}`);
   } catch (err) {
     log?.("warn", "Failed to delete temp Pascal context asset", { assetId, error: err.message });
   }
@@ -427,6 +428,7 @@ export class PascalRuntimeState {
     this.projectRotationInFlight = new Map();
     // key: `${origin}|${apiKeyHash}|${projectId}|${imageHash}` -> { origin, apiKey, projectId, id, lastUsedAt, upload }
     this.imageAssetCache = new Map();
+    this.historyAssets = new Map();
     // Active tasks for graceful shutdown cancellation
     this.inFlightTasks = new Set();
   }
