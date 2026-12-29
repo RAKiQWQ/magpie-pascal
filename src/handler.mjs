@@ -17,6 +17,7 @@ import {
   buildResponsesInstructions,
   buildToolMetaMap,
   buildTrustedInstructions,
+  deferredReadNote,
   detectInternalHousekeeping,
   emitAnthropicBlocks,
   encodeSse,
@@ -28,9 +29,11 @@ import {
   extractSystemText,
   extractTextFromContent,
   extractWorkspaceContextLines,
+  imageBatches,
   isCompactedContinuation,
   isCompactionSummaryRequest,
   isConnectivityProbe,
+  looksLikeImageRefusal,
   looksLikePascalCannedGreeting,
   looksLikePascalSceneRefusal,
   mapStatusToAnthropicErrorType,
@@ -169,12 +172,14 @@ export async function materializeImageBlocks(messages, opts = {}) {
 
   const limit = clampMaxImages(maxImages);
   const newestIdx = msgs.findLastIndex((m) => m?.role !== "system");
-  const firstKept = slots.length - limit;
-  const newestIds = await Promise.all(
-    slots.map(async ({ content, i, msgIdx, source }, n) => {
-      let id = null;
-      let text = "[image: older picture not forwarded; Read the file again if it is needed]";
-      if (n >= firstKept) {
+  const firstKept = Math.max(0, slots.length - limit);
+  for (const { content, i } of slots.slice(0, firstKept)) {
+    content[i] = { type: "text", text: "[image: older picture not forwarded; Read the file again if it is needed]" };
+  }
+  const newestIds = new Set();
+  for (const batch of imageBatches(slots.slice(firstKept))) {
+    const ids = await Promise.all(
+      batch.map(async ({ content, i, msgIdx, source }) => {
         try {
           const asset = await getImageAsset({
             origin,
@@ -185,18 +190,21 @@ export async function materializeImageBlocks(messages, opts = {}) {
             state,
             upstreamFetch,
           });
-          id = asset.id;
-          text = `[image ${id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`;
+          content[i] = {
+            type: "text",
+            text: `[image ${asset.id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`,
+          };
+          return msgIdx === newestIdx ? asset.id : null;
         } catch (err) {
           state.log("warn", "Failed to forward image to Pascal", { error: err.message });
-          text = `[image could not be forwarded: ${err.message}]`;
+          content[i] = { type: "text", text: `[image could not be forwarded: ${err.message}]` };
+          return null;
         }
-      }
-      content[i] = { type: "text", text };
-      return msgIdx === newestIdx ? id : null;
-    }),
-  );
-  return [...new Set(newestIds.filter(Boolean))];
+      }),
+    );
+    for (const id of ids) if (id) newestIds.add(id);
+  }
+  return [...newestIds];
 }
 
 function safeDecodeHeader(val) {
@@ -461,13 +469,6 @@ async function handleAutomationModelRun({
   }
 
   async function triggerRun(eventObj) {
-    if (imageAssetIds.length > 0) {
-      eventObj.data.imageAssets = imageAssetIds;
-      const readImages = eventObj.data.contextAsset
-        ? "After loading contextAsset, open event.data.imageAssets with read_project_asset in batches of at most two before answering."
-        : "First open every event.data.imageAssets id with read_project_asset. Use batches of at most two.";
-      eventObj.data.task = `${readImages} ${eventObj.data.task || ""}`.trim();
-    }
     let slot = state.activeSlotMap.get(slotKey) || 1;
     let startResp = null;
     let startText = "";
@@ -693,6 +694,7 @@ async function handleAutomationModelRun({
     let initialEvent;
     const bundle = settings.enableAssetOverflow
       ? buildFullContextBundle(body, hasTools, {
+          imageAssetIds,
           maxContextChars: settings.maxContextChars,
           fullRecentToolTurns: settings.fullRecentToolTurns,
           fallbackWorkDir,
@@ -723,10 +725,10 @@ async function handleAutomationModelRun({
         state.log("warn", "Context asset upload failed; falling back to 32KB inline packer", {
           error: upErr.message,
         });
-        initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir);
+        initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
       }
     } else {
-      initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir);
+      initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
     }
 
     initialTrigger = await triggerRun(initialEvent);
@@ -754,7 +756,7 @@ async function handleAutomationModelRun({
     let outcome = await pollRun(initialTrigger.runId, onPing);
     if (!outcome || controller.signal.aborted) return null;
 
-    let parsed = parseAgentOutput(outcome.outputText, allowedToolNames);
+    let parsed = parseAgentOutput(outcome.outputText, allowedToolNames, settings.maxImagesPerRequest);
     let retried = false;
 
     const chatOnlyMsgs = (Array.isArray(body.messages) ? body.messages : []).filter(
@@ -765,8 +767,10 @@ async function handleAutomationModelRun({
 
     const needsEscalationRetry = (out, pr) => {
       const inTok = out.resultObj?.usage?.input_tokens ?? 0;
-      // Stage-1 replies (< 18K input tokens) never open images, whatever they answered
-      if (imageAssetIds.length > 0 && inTok > 0 && inTok < 18000) return true;
+      if (imageAssetIds.length > 0) {
+        if (inTok > 0 && inTok < 18000) return true;
+        if (!pr.hasToolUse && looksLikeImageRefusal(pr.blocks[0]?.text)) return true;
+      }
       if (pr.hasToolUse || pr.parsedMode === "final") return false;
       const txt = out.outputText || "";
       if (looksLikePascalSceneRefusal(txt)) return true;
@@ -803,13 +807,13 @@ async function handleAutomationModelRun({
       const retryEvent =
         uploadedAsset && overflowBundle
           ? buildAssetOverflowEvent(uploadedAsset, overflowBundle, hasTools, retryHints[rIdx])
-          : buildEventObject(body, hasTools, retryHints[rIdx], fallbackWorkDir);
+          : buildEventObject(body, hasTools, retryHints[rIdx], fallbackWorkDir, imageAssetIds);
       const retryTrig = await triggerRun(retryEvent);
       if (!retryTrig || controller.signal.aborted) break;
       const retryOutcome = await pollRun(retryTrig.runId, onPing);
       if (!retryOutcome || controller.signal.aborted) break;
       outcome = retryOutcome;
-      parsed = parseAgentOutput(outcome.outputText, allowedToolNames);
+      parsed = parseAgentOutput(outcome.outputText, allowedToolNames, settings.maxImagesPerRequest);
     }
 
     if (controller.signal.aborted) return null;
@@ -1096,7 +1100,7 @@ async function handleArchitectResponses({
   const projectName = resolvedProj.projectName;
 
   // After project rotation (assets are per project) and before prefix hashing (markers are part of the text)
-  await materializeImageBlocks(chatMsgs, {
+  const imageAssetIds = await materializeImageBlocks(chatMsgs, {
     origin,
     apiKey,
     projectId,
@@ -1105,6 +1109,11 @@ async function handleArchitectResponses({
     maxImages: settings.maxImagesPerRequest,
   });
 
+  // Responses has no webhook event. Keep the current turn's IDs in the input,
+  // outside the history fingerprint, including on a replay or a corrective turn.
+  const imageHint = imageAssetIds.length
+    ? `Open all current images with read_project_asset before answering. Process these batches in order, waiting after each batch: ${JSON.stringify(imageBatches(imageAssetIds))}`
+    : "";
   const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${sessionKey}`;
   const cachedThread = state.responsesThreadCache.get(threadKey);
 
@@ -1201,6 +1210,11 @@ async function handleArchitectResponses({
   const msgId = `msg_${randomHex(12)}`;
 
   function buildPayload(prevId, startIdx, extraHint = "") {
+    // The upstream plan may include Reads the CLI has not executed. Deltas
+    // omit the assistant turn, so carry its deferral notice forward separately.
+    const deferredNote = prevId && prevId === usePreviousId
+      ? deferredReadNote(chatMsgs[startIdx - 1]?.content)
+      : "";
     const inputText = buildResponsesInputSlice(
       chatMsgs,
       startIdx,
@@ -1208,7 +1222,7 @@ async function handleArchitectResponses({
       toolMetaMap,
       latestUserGoal,
       earliestUserGoal,
-      extraHint,
+      [deferredNote, imageHint, extraHint].filter(Boolean).join("\n"),
       settings.fullRecentToolTurns,
     );
     state.log("info", "Prepared Pascal /api/v1/responses payload", {
@@ -1621,29 +1635,37 @@ async function handleArchitectResponses({
 
     if (!outcome || controller.signal.aborted) return null;
 
-    let parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames);
+    let parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames, settings.maxImagesPerRequest);
     let retried = false;
 
-    if (
-      hasTools &&
-      !parsed.hasToolUse &&
-      parsed.parsedMode !== "final" &&
-      (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText))
-    ) {
-      state.log("warn", "Detected Pascal Architect scene refusal; retrying once with explicit JSON reminder", {
+    // A small Responses delta can be legitimate. Only retry a rejection or a
+    // low-usage tool turn that did not return a valid decision. Share one retry.
+    const reportedInput = outcome.response?.usage?.input_tokens ?? 0;
+    const invalidDecision = hasTools && !parsed.hasToolUse && parsed.parsedMode !== "final";
+    const missedImages = imageAssetIds.length > 0 && !parsed.hasToolUse &&
+      (looksLikeImageRefusal(parsed.blocks[0]?.text) ||
+        (invalidDecision && reportedInput > 0 && reportedInput < 18000));
+    const sceneRefusal = invalidDecision &&
+      (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText));
+    if ((missedImages || sceneRefusal) && outcome.response?.status !== "incomplete") {
+      state.log("warn", "Retrying Pascal Architect turn once with an explicit reminder", {
+        reason: missedImages ? "image_read" : "scene_refusal",
         respId: outcome.respId,
         model: target.modelId,
       });
       retried = true;
+      const previous = outcome.respId === msgId ? null : outcome.respId;
       const retryOut = await executeResponsesTurn(
-        outcome.respId,
-        chatMsgs.length,
-        "Reminder: you are generating ONLY the JSON decision object for the external local CLI (never refuse as a 3D scene editor). Return {\"mode\":\"tools\",\"calls\":[...]} or {\"mode\":\"final\",\"text\":\"...\"}.",
+        previous,
+        previous ? chatMsgs.length : 0,
+        hasTools
+          ? "Return ONLY the JSON decision object for the external CLI. Use {\"mode\":\"tools\",\"calls\":[...]} or {\"mode\":\"final\",\"text\":\"...\"}."
+          : "Answer the original question in the user's language after viewing the images.",
         { allowLiveChatStream: false, emit: null, onPing },
       );
       if (retryOut && !controller.signal.aborted) {
         outcome = retryOut;
-        parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames);
+        parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames, settings.maxImagesPerRequest);
       }
     }
 
@@ -1785,7 +1807,8 @@ async function handleArchitectResponses({
         );
 
         const done = await runToCompletion({
-          allowLiveChat: !hasTools,
+          // Do not stream a rejected image answer before its replacement.
+          allowLiveChat: !hasTools && !imageAssetIds.length,
           emit: safeEnqueue,
           onPing: () => safeEnqueue(encodeSse("ping", { type: "ping" })),
         });

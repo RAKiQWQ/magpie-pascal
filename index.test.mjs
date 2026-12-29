@@ -1026,6 +1026,8 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
   }
   assert.equal(createdInstructions.length, 1);
   assert.match(createdInstructions[0], /- IMAGES: `\[image asset_\.\.\.\]`/);
+  assert.match(createdInstructions[0], /at most two images per step/);
+  assert.match(createdInstructions[0], /Read large source files in a separate step/);
   assert.match(createdInstructions[0], /read_project_asset`, for `event\.data\.contextAsset` and for images/);
 
   // Second request with the same image reuses the cached asset without uploading again
@@ -1034,6 +1036,171 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
   assert.equal(uploads.length, 3);
   assert.equal(triggers.length, 3);
   assert.deepEqual(triggers[2].data.imageAssets, ["asset_img_1"]);
+});
+
+test("Automation includes image IDs and instructions in its inline event budget", () => {
+  const imageAssetIds = Array.from({ length: 12 }, (_, i) => `asset_abcdefghijklmno${i}`);
+  const body = { messages: [{ role: "user", content: "x".repeat(31800) }] };
+  assert.equal(_internal.buildFullContextBundle(body, false).needsOverflow, false);
+  const bundle = _internal.buildFullContextBundle(body, false, { imageAssetIds });
+  assert.equal(bundle.needsOverflow, true);
+  const fallback = _internal.buildEventObject(body, false, "retry", "", imageAssetIds);
+  assert.deepEqual(fallback.data.imageAssets, imageAssetIds);
+  assert.ok(Buffer.byteLength(JSON.stringify(fallback)) <= 32200);
+});
+
+function picture(n) {
+  return {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: Buffer.from([n]).toString("base64") },
+  };
+}
+
+async function architectImages(replies, options = {}) {
+  const requests = [];
+  const uploads = { count: 0, active: 0, peak: 0 };
+  const mockFetch = async (url, init) => {
+    if (url.endsWith("/files/uploads") && init.method === "POST") {
+      const id = `asset_${++uploads.count}`;
+      uploads.peak = Math.max(uploads.peak, ++uploads.active);
+      return Response.json({ id, storageKey: id, signedUrl: `https://storage.example/${id}` });
+    }
+    if (init.method === "PUT") {
+      if (url.endsWith("/files/uploads")) uploads.active--;
+      return Response.json({ ok: true });
+    }
+    if (!url.endsWith("/api/v1/responses")) throw new Error(`Unexpected request: ${url}`);
+    requests.push(JSON.parse(init.body));
+    const answer = replies[requests.length - 1];
+    if (answer === 404) return Response.json({ error: { code: "turn_not_found" } }, { status: 404 });
+    assert.ok(answer, "unexpected extra model call");
+    const output_text = typeof answer === "string" ? answer : JSON.stringify(answer);
+    const response = { id: `resp_${requests.length}`, status: "completed", output_text, usage: { input_tokens: 694 } };
+    return new Response(makeSseStream([
+      { type: "response.output_text.delta", delta: output_text },
+      { type: "response.completed", response },
+    ]));
+  };
+  const hooks = await PascalAuthPlugin({}, {
+    _fetch: mockFetch, workspaceId: "test_ws", projectId: "test_proj", ...options,
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test_key" }));
+  const send = (messages, extra = {}) => loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST", body: JSON.stringify({ model: "architect-high", messages, ...extra }),
+  });
+  return { send, requests, uploads };
+}
+
+test("Local image Reads are separate from source Reads in JSON and XML plans", () => {
+  const tools = new Set(["Read", "Bash"]);
+  const calls = ["a.png", "b.JPEG", "c.gif", "d.webp", "code.py"].map(file_path => ({ name: "Read", input: { file_path } }));
+  calls.push({ name: "Bash", input: { command: "pwd" } });
+  const plan = _internal.parseAgentOutput(JSON.stringify({ mode: "tools", calls }), tools);
+  assert.deepEqual(plan.blocks.filter(b => b.type === "tool_use").map(b => b.name), ["Read", "Bash"]);
+  assert.equal(plan.blocks[1].input.file_path, "code.py");
+  assert.match(plan.blocks[0].text, /deferred.*a.png.*b.JPEG.*c.gif.*d.webp/);
+  const xml = calls.slice(0, 4).map(c => `<tool_call>${JSON.stringify(c)}</tool_call>`).join("\n");
+  const limited = _internal.parseAgentOutput(xml, tools, 1);
+  assert.equal(limited.blocks.filter(b => b.type === "tool_use").length, 1);
+  assert.match(limited.blocks[0].text, /deferred.*b.JPEG.*c.gif.*d.webp/);
+});
+
+test("Architect carries pending Read paths across deltas until the five images are read in 2/2/1 steps", async () => {
+  const files = ["1.png", "2.png", "3.png", "4.png", "5.png"];
+  const plans = [0, 2, 4].map(start => ({
+    mode: "tools", calls: files.slice(start).map(file_path => ({ name: "Read", input: { file_path } })),
+  }));
+  const { send, requests, uploads } = await architectImages([...plans, { mode: "final", text: "Done" }]);
+  const messages = [{ role: "user", content: "Inspect five images" }];
+  const opts = { tools: [{ name: "Read" }] };
+  const seen = [];
+  for (const count of [2, 2, 1]) {
+    const { content } = await (await send(messages, opts)).json();
+    const calls = content.filter(b => b.type === "tool_use");
+    assert.equal(calls.length, count);
+    const results = calls.map(call => ({
+      type: "tool_result", tool_use_id: call.id, content: [picture(seen.push(call.input.file_path))],
+    }));
+    messages.push({ role: "assistant", content }, { role: "user", content: results });
+  }
+  assert.equal((await (await send(messages, opts)).json()).content[0].text, "Done");
+  assert.deepEqual(seen, files);
+  assert.equal(uploads.count, 5);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.match(requests[1].input, /deferred.*3.png.*4.png.*5.png/);
+  assert.match(requests[2].input, /deferred.*5.png/);
+  assert.doesNotMatch(requests[3].input, /deferred/);
+});
+
+test("Architect batches five tool images, keeps low-token valid decisions and replays only current image hints", async () => {
+  const { send, requests, uploads } = await architectImages([
+    { mode: "final", text: "Five pictures" }, 404, { mode: "final", text: "Another picture" },
+    { mode: "tools", calls: [{ name: "Read", input: { file_path: "a.js" } }] },
+  ]);
+  const opts = { tools: [{ name: "Read" }] };
+  const messages = [
+    { role: "user", content: "Compare these pictures" },
+    { role: "assistant", content: [{ type: "tool_use", id: "t", name: "Read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: [1, 2, 3, 4, 5, 1].map(picture) }] },
+  ];
+  assert.equal((await (await send(messages, opts)).json()).content[0].text, "Five pictures");
+  assert.deepEqual(uploads, { count: 5, peak: 2, active: 0 });
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(requests[0].instructions, /event\.data/);
+  assert.match(requests[0].instructions, /at most two images per step.*Read large source files in a separate step/);
+  assert.ok(requests[0].input.endsWith('[["asset_1","asset_2"],["asset_3","asset_4"],["asset_5"]]'));
+  messages.push({ role: "assistant", content: "Five pictures" }, { role: "user", content: [picture(6)] });
+  assert.equal((await (await send(messages, opts)).json()).content[0].text, "Another picture");
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.doesNotMatch(requests[1].input, /asset_1/);
+  assert.equal(requests[2].previous_response_id, undefined);
+  assert.match(requests[2].input, /asset_1/);
+  for (const r of requests.slice(1)) assert.ok(r.input.endsWith('[["asset_6"]]'));
+  messages.push({ role: "assistant", content: "Another picture" }, { role: "user", content: "Now read a.js" });
+  assert.equal((await (await send(messages, opts)).json()).stop_reason, "tool_use");
+  assert.equal(requests[3].previous_response_id, "resp_3");
+  assert.doesNotMatch(requests[3].input, /Open all current images|asset_/);
+  assert.equal(uploads.count, 6);
+});
+
+test("Architect image chat retries a refusal once without streaming it or reuploading images", async () => {
+  const { send, requests, uploads } = await architectImages([
+    "I can’t load project assets or execute that automation here.", "Blue and red",
+  ], { maxImagesPerRequest: 2 });
+  const events = await parseAnthropicSse(await send([
+    { role: "user", content: [{ type: "text", text: "Colors?" }, picture(1), picture(2), picture(3)] },
+  ], { stream: true, model: "architect-pro" }));
+  assert.equal(events.at(-1).event, "message_stop");
+  assert.deepEqual(events.filter(e => e.data?.delta?.text).map(e => e.data.delta.text), ["Blue and red"]);
+  assert.equal(uploads.count, 2);
+  assert.equal(requests.length, 2);
+  assert.match(requests[0].input, /older picture not forwarded/);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  for (const r of requests) {
+    assert.match(r.instructions, /batches of at most two/);
+    assert.doesNotMatch(r.instructions + r.input, /event\.data|JSON decision/);
+    assert.ok(r.input.includes('[["asset_1","asset_2"]]'));
+  }
+});
+
+test("Architect accepts a short image answer and stops after one correction on persistent refusals", async () => {
+  const refusal = { mode: "final", text: "我无法读取图片。" };
+  const { send, requests } = await architectImages(["Blue", refusal, refusal]);
+  const messages = [{ role: "user", content: [picture(1)] }];
+  assert.equal((await (await send(messages)).json()).content[0].text, "Blue");
+  assert.equal(requests.length, 1);
+  const res = await send(messages, { tools: [{ name: "Read" }] });
+  assert.equal((await res.json()).content[0].text, refusal.text);
+  assert.equal(requests.length, 3);
+});
+
+test("Architect retries an invalid low-token image decision with the current IDs", async () => {
+  const { send, requests } = await architectImages(["Please paste the dialogue.", { mode: "final", text: "Green" }]);
+  const res = await send([{ role: "user", content: [picture(1)] }], { tools: [{ name: "Read" }] });
+  assert.equal((await res.json()).content[0].text, "Green");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.match(requests[1].input, /asset_1[\s\S]*JSON decision/);
 });
 
 test("paid tool failure: preserve nested Pascal error and suppress identical SSE and JSON replays", async (t) => {
