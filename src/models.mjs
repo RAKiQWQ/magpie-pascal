@@ -16,6 +16,9 @@ const FAST_EFFORT_VARIANTS = {
   medium: {},
 };
 
+export const FLASH = "deepseek-v4-1-flash";
+export const FLASH_VISION = "deepseek-v4-1-flash-vision";
+
 export const PRIMARY_MODELS = [
   {
     id: "claude-opus-5-6",
@@ -27,8 +30,25 @@ export const PRIMARY_MODELS = [
     tag: "1M · Auto",
   },
   {
+    id: FLASH, name: "DeepSeek V4.1 Flash (Pascal Automation)", context: 1000000, output: 128000,
+    reasoning: true, variants: FAST_EFFORT_VARIANTS, tag: "Auto",
+  },
+  {
+    id: FLASH_VISION, name: "DeepSeek V4.1 Flash + Architect High for images", context: 1000000, output: 128000,
+    reasoning: true, variants: FAST_EFFORT_VARIANTS, tag: "Hybrid",
+  },
+  ...["pro", "high"].map(tier => ({
+    id: "architect-" + tier,
+    name: "Pascal Architect " + (tier === "pro" ? "Pro" : "High"),
+    context: 1000000,
+    output: 128000,
+    reasoning: true,
+    variants: {},
+    tag: "Responses",
+  })),
+  {
     id: "claude-opus-5-6-architect-pro",
-    name: "Architect Pro / Opus 5.6 (Pascal Responses)",
+    name: "Architect Pro (legacy Claude alias)",
     context: 1000000,
     output: 128000,
     reasoning: true,
@@ -37,7 +57,7 @@ export const PRIMARY_MODELS = [
   },
   {
     id: "claude-opus-5-6-architect-high",
-    name: "Architect High (Pascal Responses)",
+    name: "Architect High (legacy Claude alias)",
     context: 1000000,
     output: 128000,
     reasoning: true,
@@ -220,20 +240,11 @@ export const EXTRA_MODELS = [
   },
   {
     id: "deepseek-v4-pro",
-    name: "DeepSeek V4 Pro (Pascal)",
+    name: "DeepSeek V4 Pro (Pascal Automation)",
     context: 1000000,
     output: 128000,
     reasoning: true,
     variants: STANDARD_EFFORT_VARIANTS,
-    tag: "Auto",
-  },
-  {
-    id: "deepseek-v4-1-flash",
-    name: "DeepSeek V4.1 Flash (Pascal)",
-    context: 1000000,
-    output: 128000,
-    reasoning: true,
-    variants: FAST_EFFORT_VARIANTS,
     tag: "Auto",
   },
 ];
@@ -257,27 +268,9 @@ export const ARCHITECT_MODEL_ALIASES = new Map([
   ["claude-opus-5-6-architect-pro", "architect-pro"],
 ]);
 
-export const KNOWN_AUTOMATION_MODELS = new Set([
-  "claude-opus-5-6",
-  "claude-sonnet-5-6",
-  "claude-fable-5-2",
-  "gpt-6-2-astra",
-  "gpt-6-3-astra",
-  "gpt-6-2-sol",
-  "gpt-6-sol",
-  "gpt-6-1-terra",
-  "gpt-6-luna",
-  "gemini-4-carbon",
-  "gemini-4-neon",
-  "gemini-4-argon",
-  "gemini-helium",
-  "grok-4-7",
-  "amazon-ergo-1-0",
-  "glm-5-4",
-  "kimi-k3-1-pro",
-  "deepseek-v4-pro",
-  "deepseek-v4-1-flash",
-]);
+export const KNOWN_AUTOMATION_MODELS = new Set(
+  ALL_MODELS.map(m => m.id).filter(id => !ARCHITECT_MODEL_ALIASES.has(id) && id !== FLASH_VISION && id !== "claude-haiku-5-5"),
+);
 
 export function configModel(m) {
   const variants = m.variants && Object.keys(m.variants).length > 0 ? m.variants : undefined;
@@ -335,31 +328,33 @@ export function resolveEffort(body, defaultEffort, effortHeader = "") {
   return defaultEffort;
 }
 
-export function resolveTargetEngine(requestedModel, body, effortHeader = "") {
-  const clean = String(requestedModel || "claude-opus-5-6")
-    .trim()
-    .toLowerCase()
-    .replace(/\[1m\]$/i, "")
-    .replace(/@\d+[km]$/i, "")
-    .trim();
-
-  if (ARCHITECT_MODEL_ALIASES.has(clean)) {
-    return { mode: "architect", modelId: ARCHITECT_MODEL_ALIASES.get(clean) };
+// Only explicit catalog entries may start billable work. A fixed tier wins over
+// the generic effort that Claude Code / Magpie may attach to every request.
+export function resolveTargetEngine(requestedModel, body, effortHeader = "", currentImages = false) {
+  if (typeof requestedModel !== "string") return null;
+  const id = requestedModel.trim().toLowerCase()
+    .replace(/^pascal\//, "")
+    .replace(/(?:\[1m\]|@\d+[km])+$/, "").trim();
+  if (id === FLASH_VISION) {
+    return currentImages
+      ? { mode: "architect", modelId: "architect-high", hybrid: true }
+      : { mode: "automation", modelId: FLASH, effort: resolveEffort(body, "medium", effortHeader), hybrid: true };
   }
-  if (KNOWN_AUTOMATION_MODELS.has(clean)) {
-    return { mode: "automation", modelId: clean, effort: resolveEffort(body, "medium", effortHeader) };
+  if (id === "architect" || id === "pascal-architect") {
+    const effort = String(effortHeader || body?.output_config?.effort || body?.reasoning?.effort || "medium")
+      .trim().toLowerCase();
+    const tier = new Map([
+      ["none", "low"], ["minimal", "low"], ["low", "low"], ["medium", "medium"],
+      ["high", "high"], ["max", "pro"], ["xhigh", "pro"], ["pro", "pro"],
+    ]).get(effort);
+    return tier ? { mode: "architect", modelId: "architect-" + tier } : null;
   }
-  if (clean.includes("fable")) {
-    return { mode: "automation", modelId: "claude-fable-5-2", effort: resolveEffort(body, "medium", effortHeader) };
-  }
-  if (clean.includes("opus")) {
-    return { mode: "automation", modelId: "claude-opus-5-6", effort: resolveEffort(body, "medium", effortHeader) };
-  }
-  if (clean.includes("haiku")) {
+  const modelId = ARCHITECT_MODEL_ALIASES.get(id);
+  if (modelId) return { mode: "architect", modelId };
+  if (id === "claude-haiku-5-5") {
     return { mode: "automation", modelId: "claude-sonnet-5-6", effort: resolveEffort(body, "low", effortHeader) };
   }
-  if (clean.includes("sonnet")) {
-    return { mode: "automation", modelId: "claude-sonnet-5-6", effort: resolveEffort(body, "medium", effortHeader) };
-  }
-  return { mode: "automation", modelId: "claude-opus-5-6", effort: resolveEffort(body, "medium", effortHeader) };
+  return KNOWN_AUTOMATION_MODELS.has(id)
+    ? { mode: "automation", modelId: id, effort: resolveEffort(body, "medium", effortHeader) }
+    : null;
 }

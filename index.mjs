@@ -30,7 +30,6 @@ import {
   buildAssetOverflowEvent,
   buildEventObject,
   buildFullContextBundle,
-  buildResponsesInputSlice,
   buildResponsesInstructions,
   buildTrustedInstructions,
   cleanMessageText,
@@ -132,8 +131,8 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
     maxSlots: parseNumberOption(opts.maxSlots, env.PASCAL_MAX_SLOTS, 5, 1),
     failedRunCooldownMs: parseNumberOption(opts.failedRunCooldownMs, env.PASCAL_FAILED_RUN_COOLDOWN_MS, 120000),
     enableAssetOverflow: parseBoolOption(opts.enableAssetOverflow, env.PASCAL_ENABLE_ASSET_OVERFLOW, true),
-    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_MAX_CONTEXT_CHARS, 2800000, 32000),
-    fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_FULL_RECENT_TOOL_TURNS, 3, 1),
+    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_MAX_CONTEXT_CHARS, 160000, 32000),
+    fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_FULL_RECENT_TOOL_TURNS, 1, 1),
     autoProjectPerWorkspace: parseBoolOption(
       opts.autoProjectPerWorkspace,
       env.PASCAL_AUTO_PROJECT_PER_WORKSPACE,
@@ -146,26 +145,23 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
       true,
     ),
     rotateProjectTokens: parseNumberOption(opts.rotateProjectTokens, env.PASCAL_ROTATE_PROJECT_TOKENS, 260000, 0),
-    interceptAutoModeClassifier: parseBoolOption(
-      opts.interceptAutoModeClassifier,
-      env.INTERCEPT_AUTO_MODE_CLASSIFIER,
-      true,
-    ),
     showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_SHOW_ALL_MODELS, false),
     maxImagesPerRequest: Math.min(
       16,
       parseNumberOption(opts.maxImagesPerRequest, env.PASCAL_MAX_IMAGES, 12, 1),
     ),
+    responsesMaxChars: parseNumberOption(opts.responsesMaxChars, env.PASCAL_RESPONSES_MAX_CHARS, 160000, 1),
+    nativeImages: parseBoolOption(opts.nativeImages, env.PASCAL_NATIVE_IMAGES, true),
     pollIntervalMs: parseNumberOption(opts.pollIntervalMs, undefined, 700, 1),
     pingIntervalMs: parseNumberOption(opts.pingIntervalMs, undefined, 3000, 1),
     busyRetryMs: parseNumberOption(opts.busyRetryMs, undefined, 3000, 1),
-    transient5xxMs: parseNumberOption(opts.transient5xxMs, undefined, 2500, 1),
     inProgressPollMs: parseNumberOption(opts.inProgressPollMs, undefined, 1200, 1),
   };
 
   const readSwitch = (key, fallback) => {
     if (typeof magpie?.option === "function") {
-      return magpie.option(PROVIDER, key) === true;
+      const value = magpie.option(PROVIDER, key);
+      return typeof value === "boolean" ? value : fallback;
     }
     return fallback;
   };
@@ -188,15 +184,12 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
       autoProjectPrefix: defaults.autoProjectPrefix,
       rotateProjectOnCompact: readSwitch("rotate_project_on_compact", defaults.rotateProjectOnCompact),
       rotateProjectTokens: defaults.rotateProjectTokens,
-      interceptAutoModeClassifier: readSwitch(
-        "intercept_auto_mode_classifier",
-        defaults.interceptAutoModeClassifier,
-      ),
       maxImagesPerRequest: defaults.maxImagesPerRequest,
+      nativeImages: defaults.nativeImages,
+      responsesMaxChars: Math.min(defaults.responsesMaxChars, defaults.maxContextChars),
       pollIntervalMs: defaults.pollIntervalMs,
       pingIntervalMs: defaults.pingIntervalMs,
       busyRetryMs: defaults.busyRetryMs,
-      transient5xxMs: defaults.transient5xxMs,
       inProgressPollMs: defaults.inProgressPollMs,
     };
   };
@@ -312,17 +305,6 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
           labels: { zh: "压缩或高 Token 时自动轮换新项目" },
           descriptions: {
             zh: "检测到 /compact 或高 token 项目开启新会话时，自动轮换到 -r2/-r3 新线程。",
-          },
-        },
-        {
-          key: "intercept_auto_mode_classifier",
-          label: "Handle Claude Code classifiers locally",
-          description:
-            "Answer Claude Code Auto Mode safety classifiers locally without spending Pascal runs or credits.",
-          default: defaults.interceptAutoModeClassifier,
-          labels: { zh: "本地放行 Claude Code Auto Mode 分类器" },
-          descriptions: {
-            zh: "在本地直接放行 Claude Code Auto Mode 安全分类器请求，避免消耗 Pascal 运行次数与积分。",
           },
         },
         {
@@ -516,7 +498,6 @@ export const _internal = {
   buildAssetOverflowEvent,
   buildEventObject,
   buildFullContextBundle,
-  buildResponsesInputSlice,
   buildResponsesInstructions,
   buildTrustedInstructions,
   cleanMessageText,

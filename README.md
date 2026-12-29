@@ -1,30 +1,15 @@
 # magpie-pascal
 
-> **本仓库是 [`hanpiye/magpie-pascal`](https://github.com/hanpiye/magpie-pascal) 的 fork**：在原作者版本基础上修复并补全了**图片输入（读图 / 粘贴图片）**支持。安装时请使用 `github:RAKiQWQ/magpie-pascal`；`github:hanpiye/magpie-pascal` 仍是原主未包含该修复的版本。
+本插件将 Claude Code / OpenCode 的 Anthropic Messages 请求转发到 Pascal，兼容 Magpie。需要 Node.js 18 或以上，无第三方运行时依赖。
 
-将 **Pascal Editor**（[`editor.pascal.app`](https://editor.pascal.app)）接入 **[Magpie](https://usemagpie.ai)**（同时兼容 OpenCode 1.x）的 Provider 插件，零第三方依赖，开箱即用。
+## 路由与上下文
 
-让你在 Claude Code、Claude Desktop、Codex、OpenCode、Cline 等任意连接到 Magpie 网关的客户端中直接使用 Pascal 的 **Claude 5.6**、**Architect Pro / High** 及其他 Automations 模型，并完整支持多账号池、故障转移、1M 上下文临时文件溢出、按工作区自动隔离项目、压缩自动轮换线程与本地工具调用。
-
----
-
-## 核心特性
-
-- **双引擎路由（原生 Anthropic Messages 协议）**
-  - **Saved Automations 引擎**：`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-fable-5-2`、`claude-haiku-5-5`（以及可选开启的 GPT 6 / Gemini 4 / Grok 4.7 / DeepSeek V4 / GLM 5.4 / Kimi K3.1 / Amazon Ergo 等全部 Pascal Automations 模型）。
-    - 自动管理 Saved Automations（60 次/小时/槽位），遇 `429` 自动轮换槽位（默认 5 槽）。
-    - 上下文超过 32 KB 时自动通过临时 Pascal 项目文件传递完整对话（最高约 1M tokens），完成后自动删除临时文件。
-    - 检测到 Pascal Stage-1 短路或 3D 场景助手拒答时自动升级重试（最多 2 次）。
-  - **Architect Responses 引擎**：`claude-opus-5-6-architect-pro`、`claude-opus-5-6-architect-high`（以及 `architect-medium` / `architect-low`）。
-    - 直连 `/api/v1/responses`，支持 `previous_response_id` 增量续传、实时流式输出、`turn_in_progress` 排队重试与 `turn_not_found` 自动回放。
-- **多账号池安全隔离**：工作区、默认项目、Automation 槽位与 Responses 线程缓存均按 API Key 隔离，可直接配置多个 Pascal 账号做负载均衡与 Failover。
-- **工作区隔离与自动轮换**：根据 Magpie 的 `X-Magpie-Work-Dir` 或系统提示中的工作目录自动查找/创建私有 Pascal 项目（`cc:<项目名>`）；检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2` / `-r3` 新线程。
-- **本地工具协议桥接**：自动压缩注入客户端工具目录，将 JSON 决策（及 `<tool_call>` 回退格式）还原为标准 Anthropic `tool_use` 块。
-- **图片输入（读图 / 粘贴图片）** 支持 PNG、JPEG、GIF、WebP。两条引擎按内容哈希缓存图片，单次请求分批上传，每批最多 2 张。超过 6 小时未使用的图片会在后续请求时从项目删除（桥接重启前上传的旧图片不会自动清理）。
-- **内部辅助请求本地放行**：默认本地响应 Claude Code 的 Auto Mode 分类器、提示建议、话题分类与标题生成请求，节省 Pascal 积分。
-- **断连自动取消**：客户端取消请求时自动通知 Pascal 取消运行中的任务，避免后台继续扣费。
-
----
+- 指定 `pascal/architect-pro`、`pascal/architect-high` 等固定档位时，插件向 Pascal Responses 同时发送对应的 `model` 和 `reasoning.effort`。Claude Code 的默认 medium 不会覆盖固定档位。旧的 Claude 前缀仅为兼容别名，不能保证 Architect 内部运行特定 Claude 模型。
+- `pascal/deepseek-v4-1-flash` 始终走 Flash Saved Automation。`pascal/deepseek-v4-1-flash-vision` 是单独的混合路由，有新图片时走 Architect High，文字轮走 Flash。两者都只访问 Pascal 及其签名上传地址。混合路由的文字轮只能看到先前的图片描述。
+- 未识别的模型直接返回 400。排查时查看日志中的 `Resolved Pascal route`、`Prepared Pascal /api/v1/responses payload` 和 `Pascal Architect route receipt`，分别核对解析结果、实际发送量、上游返回的模型。Pascal 的 Pro 响应可能显示 `xhigh`。
+- Responses 保留消息角色，移除 Claude 自动插入的 `system-reminder`。会话、模型、项目、账号、历史内容及上一条助手回复一致时使用 `previous_response_id`。历史被编辑、续传失效或插件重启时重新打包，默认只保留最近一轮完整工具结果。正文超过 `responsesMaxChars` 则返回 413，避免误发超长请求。
+- Saved Automation 每次独立运行。超出约 32 KB 的对话可用临时项目文件传递。图片上传缓存、Responses 续传与上游提示缓存相互独立。插件保留真实用量，缺失缓存字段时设置 `magpie_cache_unknown`。本地字符限制无法约束 Pascal 内部推理的 token 数。
+- Claude Code 的权限分类请求不会自动批准。请使用手动授权。遇到上游 5xx 时插件不主动重发 Responses POST。若达到积分上限且没有输出，返回 `max_credits` 错误。
 
 ## 安装
 
@@ -69,13 +54,15 @@ magpie provider test pascal
 | 模型 ID | 显示名称 | 引擎 | 上下文 / 输出 |
 | --- | --- | --- | --- |
 | `pascal/claude-opus-5-6` | Claude Opus 5.6 (Pascal) | Saved Automations | 1M / 128K |
-| `pascal/claude-opus-5-6-architect-pro` | Architect Pro / Opus 5.6 (Pascal Responses) | `/api/v1/responses` | 1M / 128K |
-| `pascal/claude-opus-5-6-architect-high` | Architect High (Pascal Responses) | `/api/v1/responses` | 1M / 128K |
+| `pascal/deepseek-v4-1-flash` | DeepSeek V4.1 Flash | Saved Automations | 1M / 128K |
+| `pascal/deepseek-v4-1-flash-vision` | Flash + Architect High | 按本轮图片路由 | 1M / 128K |
+| `pascal/architect-pro`、`pascal/claude-opus-5-6-architect-pro` | Architect Pro | `/api/v1/responses` | 1M / 128K |
+| `pascal/architect-high`、`pascal/claude-opus-5-6-architect-high` | Architect High (Pascal Responses) | `/api/v1/responses` | 1M / 128K |
 | `pascal/claude-sonnet-5-6` | Claude Sonnet 5.6 (Pascal) | Saved Automations | 1M / 128K |
 | `pascal/claude-fable-5-2` | Claude Fable 5.2 (Pascal) | Saved Automations | 1M / 128K |
 | `pascal/claude-haiku-5-5` | Claude Sonnet 5.6 Fast (Pascal) | Saved Automations (`low` effort) | 1M / 128K |
 
-在 Magpie 的 **Providers → Pascal** 中开启 **「显示全部 Pascal 模型」**（`show_all_models`），还可额外列出：`architect-medium`、`architect-low`、`gpt-6-3-astra`、`gpt-6-2-astra`、`gpt-6-2-sol`、`gpt-6-sol`、`gpt-6-1-terra`、`gpt-6-luna`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-argon`、`gemini-helium`、`grok-4-7`、`amazon-ergo-1-0`、`glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-pro`、`deepseek-v4-1-flash`。
+在 Magpie 的 **Providers → Pascal** 中开启 **「显示全部 Pascal 模型」**（`show_all_models`），还可额外列出：`architect-medium`、`architect-low`、`gpt-6-3-astra`、`gpt-6-2-astra`、`gpt-6-2-sol`、`gpt-6-sol`、`gpt-6-1-terra`、`gpt-6-luna`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-argon`、`gemini-helium`、`grok-4-7`、`amazon-ergo-1-0`、`glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-pro`。
 
 ---
 
@@ -88,7 +75,6 @@ magpie provider test pascal
 | `asset_overflow` | `true` | 超过 32 KB 时通过临时 Pascal 项目文件传递完整上下文（最高 ~1M tokens） |
 | `auto_project_per_workspace` | `true` | 按工作区目录自动查找/创建 `cc:<项目名>` 隔离会话与并发锁 |
 | `rotate_project_on_compact` | `true` | 检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2/-r3` |
-| `intercept_auto_mode_classifier` | `true` | 本地放行 Claude Code Auto Mode 分类器请求 |
 | `show_all_models` | `false` | 显示全部 Pascal 支持的扩展模型 |
 
 ### 高级 JSON 参数（可选）
@@ -102,8 +88,10 @@ magpie plugin options magpie-pascal '{
   "maxDurationSec": 600,
   "maxSlots": 5,
   "failedRunCooldownMs": 120000,
-  "maxContextChars": 2800000,
-  "fullRecentToolTurns": 3,
+  "maxContextChars": 160000,
+  "fullRecentToolTurns": 1,
+  "nativeImages": true,
+  "responsesMaxChars": 160000,
   "autoProjectPrefix": "cc:",
   "rotateProjectTokens": 260000,
   "maxImagesPerRequest": 12
@@ -114,14 +102,15 @@ magpie plugin options magpie-pascal '{
 
 - **转发总量** 默认保留请求中最近 12 个图片块，包含历史消息。`maxImagesPerRequest` 或 `PASCAL_MAX_IMAGES` 可设为 1–16。超出上限的旧图片会替换为提示。一次粘贴 5 张图时，默认可全部转发，无需把总量改成 2。
 - **本地工具** 两条引擎每步最多发出 2 个按扩展名识别的图片 `Read` 调用（总量设为 1 时最多 1 个）。同一步还有其他文件 `Read` 时，先读其他文件。插件将暂缓的图片路径写入对话，交给模型在后续步骤重新请求。该限制不解析 Bash 脚本或其他工具的内部操作。
-- **Pascal 读图** 插件用 `[image asset_...]` 标记替代图片。Automations 在 `event.data.imageAssets` 中列出本轮图片，Responses 在 `input` 中列出分组后的本轮图片 ID。两者均提示模型依次调用 `read_project_asset`，每批最多 2 张。Pascal 内部的实际调用顺序由上游控制。
+- **Pascal 读图** Responses 默认通过 `input_image` 直接发送图片。设 `nativeImages: false` 可恢复项目资产方式。混合路由固定使用原生图片。Automations 通过 `read_project_asset` 读取上传的文件，复用同账号和项目内相同图片的上传结果。若 Pascal 明确返回图片被省略，插件会报告 422 并抑制重复计费，不会自行切换模型。
+- **积分** `architectProMaxCredits` 默认未设置。Pro 会在执行前检查最坏情况下的费用，额度太低可能不会启动。其他档位使用 `maxCredits`，Pascal 文档说明非 Pro 可能在完成一轮调用后才检查上限。
 - **异常回复** 带新图片时，Automations 保留原有的低输入量重试。Responses 遇到明确的读图拒答，或输入少于 18,000 tokens 且未返回有效工具决策时，最多追加一次纠正请求，可能产生额外积分。有效的短回答不会仅因输入量低而触发重试。带新图的流式聊天会先等候检查结果，避免输出两份回答。
 
 ### 工具执行完后出现连接错误
 
 使用 Saved Automations 时，可以按插件日志中的 `runId` 核对 Pascal 运行记录。若 Pascal 已把任务标为 `failed`，插件会返回上游错误码、错误信息、运行 ID 和可用的积分记录。客户端可能只显示 `Claude API connection error`。
 
-当工具结果对应的任务失败且 Pascal 已记录积分时，同一插件实例默认在 120 秒内拦截同账号、项目、模型、推理强度及会话中消息完全相同的重试，包括从流式切换到非流式的请求。修改消息后可立即继续。此保护不跨进程或账号，重启后清空。用 `failedRunCooldownMs` 或 `PASCAL_FAILED_RUN_COOLDOWN_MS` 调整时长，设为 `0` 可关闭。
+当图片或工具结果对应的任务失败且 Pascal 已记录积分时，同一插件实例默认在 120 秒内拦截同账号、项目、模型、推理强度及会话中消息完全相同的重试，包括从流式切换到非流式的请求。修改消息后可立即继续。此保护不跨进程或账号，重启后清空。用 `failedRunCooldownMs` 或 `PASCAL_FAILED_RUN_COOLDOWN_MS` 调整时长，设为 `0` 可关闭。
 
 ---
 

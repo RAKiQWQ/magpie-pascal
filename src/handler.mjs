@@ -1,4 +1,5 @@
-import { resolveTargetEngine } from "./models.mjs";
+import { normalizeMessages, prepareInput, messageKey, hasImages, turnHasImages, turnStart, textHistory } from "./responses-input.mjs";
+import { resolveTargetEngine, KNOWN_AUTOMATION_MODELS } from "./models.mjs";
 import {
   cancelPascalResponse,
   cancelPascalRun,
@@ -13,15 +14,12 @@ import {
   buildAssetOverflowEvent,
   buildEventObject,
   buildFullContextBundle,
-  buildResponsesInputSlice,
   buildResponsesInstructions,
-  buildToolMetaMap,
   buildTrustedInstructions,
   deferredReadNote,
   detectInternalHousekeeping,
   emitAnthropicBlocks,
   encodeSse,
-  extractEarliestUserGoal,
   extractLatestUserGoal,
   extractOutputTextFromResponse,
   extractPascalUsage,
@@ -171,7 +169,7 @@ export async function materializeImageBlocks(messages, opts = {}) {
   if (slots.length === 0) return [];
 
   const limit = clampMaxImages(maxImages);
-  const newestIdx = msgs.findLastIndex((m) => m?.role !== "system");
+  const current = turnStart(msgs);
   const firstKept = Math.max(0, slots.length - limit);
   for (const { content, i } of slots.slice(0, firstKept)) {
     content[i] = { type: "text", text: "[image: older picture not forwarded; Read the file again if it is needed]" };
@@ -194,9 +192,12 @@ export async function materializeImageBlocks(messages, opts = {}) {
             type: "text",
             text: `[image ${asset.id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`,
           };
-          return msgIdx === newestIdx ? asset.id : null;
+          return msgIdx >= current ? asset.id : null;
         } catch (err) {
           state.log("warn", "Failed to forward image to Pascal", { error: err.message });
+          if (msgIdx >= current) {
+            throw makePascalHttpError(err.httpStatus || 502, "Current image upload failed. No Pascal run started.");
+          }
           content[i] = { type: "text", text: `[image could not be forwarded: ${err.message}]` };
           return null;
         }
@@ -205,6 +206,12 @@ export async function materializeImageBlocks(messages, opts = {}) {
     for (const id of ids) if (id) newestIds.add(id);
   }
   return [...newestIds];
+}
+
+function imageUploadError(err) {
+  const status = err.httpStatus || 502;
+  return anthropicErrorResponse(status, status === 400 ? "invalid_request_error" : "api_error",
+    err.message, { "x-should-retry": "false" });
 }
 
 function safeDecodeHeader(val) {
@@ -381,7 +388,7 @@ async function handleAutomationModelRun({
   // Claude Code may replay a failed SSE request as non-streaming. Fingerprint the
   // original messages before replacing images with temporary asset IDs.
   const messages = Array.isArray(body.messages) ? body.messages : [];
-  const failureKey = settings.failedRunCooldownMs > 0 && messageHasToolResult(messages.at(-1))
+  const failureKey = settings.failedRunCooldownMs > 0 && (messageHasToolResult(messages.at(-1)) || turnHasImages(messages))
     ? sha256(JSON.stringify([slotKey, magpieSession, messages]))
     : null;
   if (failureKey) {
@@ -390,22 +397,39 @@ async function handleAutomationModelRun({
       const seconds = Math.ceil((previous.until - Date.now()) / 1000);
       state.log("warn", "Skipped duplicate paid Pascal tool continuation", { runId: previous.runId });
       return anthropicErrorResponse(
-        502,
-        "api_error",
+        previous.status ?? 502,
+        previous.status === 422 ? "invalid_request_error" : "api_error",
         `${previous.message} Duplicate retry suppressed for ${seconds}s. No new Pascal run was started.`,
         { "x-should-retry": "false" },
       );
     }
     state.failedToolRuns.delete(failureKey);
   }
-  const imageAssetIds = await materializeImageBlocks(messages, {
-    origin,
-    apiKey,
-    projectId,
-    state,
-    upstreamFetch,
-    maxImages: settings.maxImagesPerRequest,
-  });
+  function rememberFailure(runId, err) {
+    if (!failureKey) return;
+    err.retryable = false;
+    state.failedToolRuns.set(failureKey, {
+      runId, status: err.httpStatus, message: err.message,
+      until: Date.now() + settings.failedRunCooldownMs,
+    });
+    if (state.failedToolRuns.size > 128) {
+      state.failedToolRuns.delete(state.failedToolRuns.keys().next().value);
+    }
+  }
+
+  let imageAssetIds;
+  try {
+    imageAssetIds = await materializeImageBlocks(messages, {
+      origin,
+      apiKey,
+      projectId,
+      state,
+      upstreamFetch,
+      maxImages: settings.maxImagesPerRequest,
+    });
+  } catch (err) {
+    return imageUploadError(err);
+  }
   const instructions = buildTrustedInstructions(body, settings.enableAssetOverflow);
   const isStream = Boolean(body.stream);
   const msgId = `msg_${randomHex(12)}`;
@@ -643,15 +667,7 @@ async function handleAutomationModelRun({
     if (!run || (run.status !== "completed" && run.status !== "waiting") || run.result?.status === "failed") {
       const err = automationRunError(run, runId);
       if (failureKey && (run?.status === "failed" || run?.result?.status === "failed") && run.credits > 0) {
-        err.retryable = false;
-        state.failedToolRuns.set(failureKey, {
-          runId,
-          message: err.message,
-          until: Date.now() + settings.failedRunCooldownMs,
-        });
-        if (state.failedToolRuns.size > 128) {
-          state.failedToolRuns.delete(state.failedToolRuns.keys().next().value);
-        }
+        rememberFailure(runId, err);
       }
       throw err;
     }
@@ -671,6 +687,14 @@ async function handleAutomationModelRun({
       } catch {}
     }
 
+    // The asset endpoint may omit pixels even though the automation is
+    // "completed". Retrying the same tool on the same runtime costs credits.
+    if (imageAssetIds.length && /image omitted: this model reads text only|this run[’']s model reads text only/i.test(outputText)) {
+      const err = makePascalHttpError(422,
+        `Pascal omitted the image for ${target.modelId} (run ${runId}, ${run.credits ?? "unknown"} credits). Use architect-high for native images. No retry was sent.`);
+      rememberFailure(runId, err);
+      throw err;
+    }
     return { run, resultObj, outputText: outputText || "" };
   }
 
@@ -767,8 +791,9 @@ async function handleAutomationModelRun({
 
     const needsEscalationRetry = (out, pr) => {
       const inTok = out.resultObj?.usage?.input_tokens ?? 0;
+      if (uploadedAsset && !pr.hasToolUse && looksLikeImageRefusal(pr.blocks[0]?.text)) return true;
       if (imageAssetIds.length > 0) {
-        if (inTok > 0 && inTok < 18000) return true;
+        if (hasTools && !pr.hasToolUse && pr.parsedMode !== "final" && inTok > 0 && inTok < 18000) return true;
         if (!pr.hasToolUse && looksLikeImageRefusal(pr.blocks[0]?.text)) return true;
       }
       if (pr.hasToolUse || pr.parsedMode === "final") return false;
@@ -818,7 +843,13 @@ async function handleAutomationModelRun({
 
     if (controller.signal.aborted) return null;
 
+    if (uploadedAsset && !parsed.hasToolUse && looksLikeImageRefusal(parsed.blocks[0]?.text)) {
+      throw makePascalHttpError(502, "Pascal could not load the conversation asset after retrying.");
+    }
     const { run, resultObj, outputText } = outcome;
+    if (resultObj?.model && resultObj.model !== target.modelId && KNOWN_AUTOMATION_MODELS.has(resultObj.model)) {
+      throw makePascalHttpError(502, `Requested ${target.modelId}, Pascal reported ${resultObj.model} (run ${run.id}).`);
+    }
     const reasoningText = extractReasoningFromResponse(resultObj);
     const {
       inputTokens,
@@ -1042,12 +1073,10 @@ async function handleArchitectResponses({
   const wsContext = extractWorkspaceContextLines(sysText, fallbackWorkDir);
 
   const chatMsgs = origMsgs.filter((m) => m?.role !== "system");
-  const toolMetaMap = buildToolMetaMap(chatMsgs);
-  const latestUserGoal = extractLatestUserGoal(chatMsgs);
-  const earliestUserGoal = extractEarliestUserGoal(chatMsgs);
-  const instructions = buildResponsesInstructions(body, wsContext);
-
-  const firstMsgFp = sha256(chatMsgs[0] ? extractTextFromContent(chatMsgs[0].content) : "empty");
+  const nativeImages = target.hybrid || settings.nativeImages;
+  const instructions = buildResponsesInstructions(body, wsContext, nativeImages);
+  const keys = chatMsgs.map(messageKey);
+  const firstMsgFp = keys[0] || "empty";
   const sessionKey = magpieSession ? `${sha256(magpieSession)}:${firstMsgFp}` : firstMsgFp;
 
   if (
@@ -1099,31 +1128,30 @@ async function handleArchitectResponses({
   const projectId = resolvedProj.projectId;
   const projectName = resolvedProj.projectName;
 
-  // After project rotation (assets are per project) and before prefix hashing (markers are part of the text)
-  const imageAssetIds = await materializeImageBlocks(chatMsgs, {
-    origin,
-    apiKey,
-    projectId,
-    state,
-    upstreamFetch,
-    maxImages: settings.maxImagesPerRequest,
-  });
+  const currentImages = turnHasImages(chatMsgs);
+  let imageAssetIds;
+  try {
+    imageAssetIds = nativeImages ? [] : await materializeImageBlocks(chatMsgs, {
+      origin,
+      apiKey,
+      projectId,
+      state,
+      upstreamFetch,
+      maxImages: settings.maxImagesPerRequest,
+    });
+  } catch (err) {
+    return imageUploadError(err);
+  }
 
   // Responses has no webhook event. Keep the current turn's IDs in the input,
   // outside the history fingerprint, including on a replay or a corrective turn.
   const imageHint = imageAssetIds.length
     ? `Open all current images with read_project_asset before answering. Process these batches in order, waiting after each batch: ${JSON.stringify(imageBatches(imageAssetIds))}`
     : "";
-  const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${sessionKey}`;
+  const threadKey = `${origin}|${apiKeyHash}|${projectId}|${target.modelId}|${target.hybrid ? "hybrid" : "direct"}|${sessionKey}`;
   const cachedThread = state.responsesThreadCache.get(threadKey);
 
-  const computePrefixHash = (count) => {
-    const sample = chatMsgs
-      .slice(0, count)
-      .map((m) => `${m.role}:${sha256(extractTextFromContent(m.content))}`)
-      .join("|");
-    return sha256(sample);
-  };
+  const computePrefixHash = count => sha256(keys.slice(0, count).join("|"));
 
   let usePreviousId = null;
   let deltaStartIdx = 0;
@@ -1131,6 +1159,7 @@ async function handleArchitectResponses({
     cachedThread &&
     chatMsgs.length > cachedThread.lastMsgCount &&
     chatMsgs[cachedThread.prevUserCount]?.role === "assistant" &&
+    keys[cachedThread.prevUserCount] === cachedThread.assistantKey &&
     computePrefixHash(cachedThread.prevUserCount) === cachedThread.prevUserHash
   ) {
     usePreviousId = cachedThread.lastResponseId;
@@ -1215,26 +1244,19 @@ async function handleArchitectResponses({
     const deferredNote = prevId && prevId === usePreviousId
       ? deferredReadNote(chatMsgs[startIdx - 1]?.content)
       : "";
-    const inputText = buildResponsesInputSlice(
-      chatMsgs,
-      startIdx,
-      hasTools,
-      toolMetaMap,
-      latestUserGoal,
-      earliestUserGoal,
-      [deferredNote, imageHint, extraHint].filter(Boolean).join("\n"),
-      settings.fullRecentToolTurns,
+    const { input, inputChars, imageCount, sentMessages } = prepareInput(
+      chatMsgs, startIdx, hasTools, settings, [deferredNote, imageHint, extraHint].filter(Boolean).join("\n"),
     );
+    const effort = target.modelId.slice("architect-".length);
     state.log("info", "Prepared Pascal /api/v1/responses payload", {
-      model: target.modelId,
-      inputChars: inputText.length,
-      instructionsChars: instructions.length,
-      deltaMode: Boolean(prevId),
+      requestedModel, model: target.modelId, effort, inputChars, imageCount, sentMessages,
+      instructionsChars: instructions.length, deltaMode: Boolean(prevId),
     });
     return {
       model: target.modelId,
+      reasoning: { effort },
       instructions,
-      input: inputText,
+      input,
       stream: true,
       metadata,
       ...(prevId ? { previous_response_id: prevId } : {}),
@@ -1263,7 +1285,7 @@ async function handleArchitectResponses({
     }
 
     if (upstream.ok) {
-      return { ok: true, upstream };
+      return { ok: true, upstream, payload };
     }
 
     const errText = await upstream.text().catch(() => "");
@@ -1278,10 +1300,15 @@ async function handleArchitectResponses({
     return {
       ok: false,
       status: upstream.status,
+      payload,
       code,
       errJson,
       errText,
     };
+  }
+
+  function isStaleTurn(code, status) {
+    return code === "turn_not_found" || code === "previous_response_not_active" || (!code && status === 404);
   }
 
   function makeUpstreamError(resInfo) {
@@ -1414,7 +1441,8 @@ async function handleArchitectResponses({
       return { failedErr, liveIdx };
     }
 
-    if (finalResponse?.status === "in_progress" && activeRespId) {
+    activeRespId ||= finalResponse?.id;
+    if (["in_progress", "queued"].includes(finalResponse?.status) && activeRespId) {
       const pollDeadline = Date.now() + (settings.maxDurationSec + 300) * 1000;
       while (Date.now() < pollDeadline && !controller.signal.aborted) {
         await sleep(settings.inProgressPollMs, controller.signal);
@@ -1438,7 +1466,25 @@ async function handleArchitectResponses({
       }
     }
 
+    if (controller.signal.aborted) return { failedErr: { message: "Request cancelled" }, liveIdx };
+    if (finalResponse?.error || !["completed", "incomplete"].includes(finalResponse?.status)) {
+      return { failedErr: finalResponse?.error || { message: "Pascal stream ended without a completed response" }, liveIdx };
+    }
+    const actual = finalResponse.model?.replace(/^pascal-/, "");
+    state.log("info", "Pascal Architect route receipt", {
+      requestedModel, sent: target.modelId, returned: actual ?? null,
+      returnedEffort: finalResponse.reasoning?.effort ?? null, responseId: finalResponse.id,
+    });
+    if (/^architect-(low|medium|high|pro)$/.test(actual) && actual !== target.modelId) {
+      return { failedErr: { code: "model_mismatch", message: `Requested ${target.modelId}, Pascal reported ${actual}` }, liveIdx };
+    }
     const outputText = extractOutputTextFromResponse(finalResponse) || streamedText;
+    if (finalResponse.incomplete_details?.reason === "max_credits" && !outputText.trim()) {
+      return { failedErr: {
+        code: "max_credits",
+        message: `Pascal stopped ${target.modelId} at its credit limit before returning an answer. No retry was sent.`,
+      }, liveIdx };
+    }
     const reasoningText = extractReasoningFromResponse(finalResponse) || streamedThinking;
     const respId = finalResponse?.id || activeRespId || msgId;
     respTracker.responseId = null;
@@ -1474,9 +1520,8 @@ async function handleArchitectResponses({
     extraHint = "",
     { allowLiveChatStream = false, emit = null, onPing = null, initialOpened = null } = {},
   ) {
-    const payload = buildPayload(prevId, startIdx, extraHint);
+    const payload = initialOpened?.payload ?? buildPayload(prevId, startIdx, extraHint);
     const maxBusyRetries = 18;
-    let transient5xxRetries = 0;
 
     for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
       if (controller.signal.aborted) return null;
@@ -1502,20 +1547,6 @@ async function handleArchitectResponses({
           await sleep(settings.busyRetryMs, controller.signal);
           continue;
         }
-        if (
-          (opened.status === 500 || opened.status === 502 || opened.status === 503) &&
-          transient5xxRetries < 2
-        ) {
-          transient5xxRetries += 1;
-          if (onPing) onPing();
-          state.log("warn", "Transient upstream 5xx from Pascal /api/v1/responses; retrying", {
-            status: opened.status,
-            retry: transient5xxRetries,
-            model: target.modelId,
-          });
-          await sleep(settings.transient5xxMs, controller.signal);
-          continue;
-        }
         throw makeUpstreamError(opened);
       }
 
@@ -1531,7 +1562,7 @@ async function handleArchitectResponses({
           await sleep(settings.busyRetryMs, controller.signal);
           continue;
         }
-        const status = code === "turn_in_progress" ? 409 : code === "turn_not_found" ? 404 : 502;
+        const status = code === "max_credits" ? 402 : code === "turn_in_progress" ? 409 : code === "turn_not_found" ? 404 : 502;
         const e = makePascalHttpError(status, `[Pascal ${code || "failed"}] ${res.failedErr?.message || "Response failed"}`, code);
         e.anthropicType = mapStatusToAnthropicErrorType(status, code);
         throw e;
@@ -1555,7 +1586,7 @@ async function handleArchitectResponses({
     if (
       !attemptOpened.ok &&
       usePreviousId &&
-      (attemptOpened.status === 404 || attemptOpened.code === "turn_not_found")
+      isStaleTurn(attemptOpened.code, attemptOpened.status)
     ) {
       state.log("warn", "previous_response_id not found; retrying with full conversation context", {
         previousResponseId: usePreviousId,
@@ -1572,9 +1603,7 @@ async function handleArchitectResponses({
 
     if (!attemptOpened.ok) {
       const retryableBusy = attemptOpened.status === 409 && attemptOpened.code === "turn_in_progress";
-      const retryable5xx =
-        attemptOpened.status === 500 || attemptOpened.status === 502 || attemptOpened.status === 503;
-      if (!retryableBusy && !retryable5xx) {
+      if (!retryableBusy) {
         const err = makeUpstreamError(attemptOpened);
         cleanup();
         state.log("warn", "Pascal /api/v1/responses failed before stream start", {
@@ -1616,7 +1645,7 @@ async function handleArchitectResponses({
         initialOpened: preOpened,
       });
     } catch (firstErr) {
-      if (usePreviousId && (firstErr.httpStatus === 404 || firstErr.pascalCode === "turn_not_found")) {
+      if (usePreviousId && isStaleTurn(firstErr.pascalCode, firstErr.httpStatus)) {
         state.log("warn", "previous_response_id not found; retrying with full conversation context", {
           previousResponseId: usePreviousId,
         });
@@ -1642,7 +1671,7 @@ async function handleArchitectResponses({
     // low-usage tool turn that did not return a valid decision. Share one retry.
     const reportedInput = outcome.response?.usage?.input_tokens ?? 0;
     const invalidDecision = hasTools && !parsed.hasToolUse && parsed.parsedMode !== "final";
-    const missedImages = imageAssetIds.length > 0 && !parsed.hasToolUse &&
+    const missedImages = currentImages && !parsed.hasToolUse &&
       (looksLikeImageRefusal(parsed.blocks[0]?.text) ||
         (invalidDecision && reportedInput > 0 && reportedInput < 18000));
     const sceneRefusal = invalidDecision &&
@@ -1671,9 +1700,10 @@ async function handleArchitectResponses({
 
     if (controller.signal.aborted) return null;
 
-    if (outcome.respId && outcome.response?.status === "completed") {
+    if (outcome.response?.id && outcome.response.status === "completed") {
       state.responsesThreadCache.set(threadKey, {
         lastResponseId: outcome.respId,
+        assistantKey: messageKey({ role: "assistant", content: parsed.blocks }),
         lastMsgCount: chatMsgs.length + 1,
         prevUserCount: chatMsgs.length,
         prevUserHash: computePrefixHash(chatMsgs.length),
@@ -1808,7 +1838,7 @@ async function handleArchitectResponses({
 
         const done = await runToCompletion({
           // Do not stream a rejected image answer before its replacement.
-          allowLiveChat: !hasTools && !imageAssetIds.length,
+          allowLiveChat: !hasTools && !currentImages,
           emit: safeEnqueue,
           onPing: () => safeEnqueue(encodeSse("ping", { type: "ping" })),
         });
@@ -1890,6 +1920,9 @@ export function createPascalFetch({
       return anthropicErrorResponse(400, "invalid_request_error", `Invalid JSON body: ${err.message}`);
     }
 
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return anthropicErrorResponse(400, "invalid_request_error", "Expected a Messages request object.");
+    }
     if (pathname.endsWith("/messages/count_tokens")) {
       return handleCountTokens(body);
     }
@@ -1910,9 +1943,25 @@ export function createPascalFetch({
       workspaceId: settings.workspaceId,
       projectId: settings.projectId,
     };
-    const requestedModel = body.model || "claude-opus-5-6";
+    const requestedModel = body.model;
+    const effortHeader = safeDecodeHeader(headers.get("x-magpie-effort"));
+    body.messages = normalizeMessages(Array.isArray(body.messages) ? body.messages : []);
+    const currentImages = turnHasImages(body.messages);
+    const target = resolveTargetEngine(requestedModel, body, effortHeader, currentImages);
+    if (!target) {
+      return anthropicErrorResponse(400, "invalid_request_error", "Unknown or missing Pascal model or Architect effort.");
+    }
+    if (target.hybrid && !currentImages) body.messages = textHistory(body.messages);
+    if (!body.messages.some(m => m?.role === "user")) {
+      return anthropicErrorResponse(400, "invalid_request_error", "Missing user message.");
+    }
+    state.log("info", "Resolved Pascal route", {
+      requestedModel, engine: target.mode, model: target.modelId, hybrid: !!target.hybrid,
+      clientEffort: effortHeader || body.output_config?.effort || body.reasoning?.effort,
+      effectiveEffort: target.effort ?? target.modelId.slice("architect-".length),
+    });
 
-    if (isConnectivityProbe(body)) {
+    if (isConnectivityProbe(body) && !hasImages(body.messages[0])) {
       return handleVerifyProbe({
         origin,
         apiKey,
@@ -1926,7 +1975,10 @@ export function createPascalFetch({
       });
     }
 
-    const housekeeping = detectInternalHousekeeping(body, settings.interceptAutoModeClassifier);
+    const housekeeping = detectInternalHousekeeping(body);
+    if (housekeeping?.unsupported) {
+      return anthropicErrorResponse(400, "invalid_request_error", "Pascal cannot authorize local CLI actions. Use manual permissions.");
+    }
     if (housekeeping) {
       state.log("info", "Handled internal housekeeping request locally", {
         kind: housekeeping.kind,
@@ -1935,11 +1987,9 @@ export function createPascalFetch({
       return syntheticAnthropicResponse(requestedModel, housekeeping.reply, Boolean(body.stream));
     }
 
-    const effortHeader = safeDecodeHeader(headers.get("x-magpie-effort"));
     const magpieWorkDir = safeDecodeHeader(headers.get("x-magpie-work-dir"));
     const magpieSession = safeDecodeHeader(headers.get("x-magpie-session") || headers.get("x-pascal-session"));
 
-    const target = resolveTargetEngine(requestedModel, body, effortHeader);
     if (target.mode === "architect") {
       return handleArchitectResponses({
         origin,

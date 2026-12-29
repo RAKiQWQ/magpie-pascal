@@ -77,7 +77,6 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
       asset_overflow: true,
       auto_project_per_workspace: true,
       rotate_project_on_compact: true,
-      intercept_auto_mode_classifier: true,
       show_all_models: false,
     }),
   });
@@ -89,7 +88,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(p.npm, "@ai-sdk/anthropic");
   assert.equal(p.website, "https://editor.pascal.app");
   assert.equal(p.keysUrl, "https://editor.pascal.app/settings");
-  assert.equal(Object.keys(p.models).length, 6);
+  assert.equal(Object.keys(p.models).length, 10);
   assert.ok(p.models["claude-opus-5-6"]);
   assert.ok(p.models["claude-opus-5-6-architect-pro"]);
   assert.deepEqual(p.models["claude-opus-5-6"].modalities, {
@@ -107,14 +106,14 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.ok(hooks.auth.methods[1].prompts.some((pr) => pr.type === "password"));
   assert.equal(typeof hooks.auth.methods[1].authorize, "function");
 
-  // show_all_models off -> 6 models
+  // show_all_models off -> 10 models
   const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
-  assert.equal(Object.keys(modelsOff).length, 6);
+  assert.equal(Object.keys(modelsOff).length, 10);
   assert.equal(modelsOff["claude-opus-5-6"].api.npm, "@ai-sdk/anthropic");
   assert.equal(modelsOff["claude-opus-5-6"].capabilities.attachment, true);
   assert.equal(modelsOff["claude-opus-5-6"].capabilities.input.image, true);
 
-  // show_all_models on -> 24 models
+  // show_all_models on -> entire catalog
   const hooksAll = await PascalAuthPlugin({
     magpie: makeMockMagpie({ show_all_models: true }),
   });
@@ -173,34 +172,12 @@ test("protocol helpers: effort resolution, workspace extraction, housekeeping, a
   assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "/tmp"), null);
   assert.equal(_internal.extractWorkspaceProjectInfo({}, "cc:", "C:\\Users\\Alice"), null);
 
-  // Housekeeping detection
-  assert.deepEqual(
-    _internal.detectInternalHousekeeping({
-      stream: false,
-      system: "Respond with <block>no</block> if allowed.",
-      messages: [{ role: "user", content: "<transcript>ls</transcript>" }],
-    }),
-    { kind: "auto_mode_block_classifier", reply: "<block>no</block>" },
-  );
-  assert.equal(
-    _internal.detectInternalHousekeeping(
-      {
-        stream: false,
-        system: "Respond with <block>no</block> if allowed.",
-        messages: [{ role: "user", content: "<transcript>ls</transcript>" }],
-      },
-      false,
-    ),
-    null,
-  );
-  assert.deepEqual(
-    _internal.detectInternalHousekeeping({
-      stream: false,
-      system: "Output <severity>N</severity>.",
-      messages: [{ role: "user", content: "check" }],
-    }),
-    { kind: "auto_mode_severity_classifier", reply: "<severity>0</severity>" },
-  );
+  // Housekeeping cannot approve a local action.
+  for (const system of ["Respond with <block>no</block> if allowed.", "Output <severity>N</severity>."]) {
+    assert.deepEqual(_internal.detectInternalHousekeeping({
+      system, messages: [{ role: "user", content: "<transcript>ls</transcript>" }],
+    }), { kind: "permission_check", unsupported: true });
+  }
   assert.equal(
     _internal.detectInternalHousekeeping({
       tools: [{ name: "Bash" }],
@@ -398,7 +375,6 @@ test("Saved Automation flow: 429 slot rotation, Stage-1 escalation retry, SSE ou
         asset_overflow: true,
         auto_project_per_workspace: true,
         rotate_project_on_compact: true,
-        intercept_auto_mode_classifier: true,
       }),
     },
     { _fetch: mockFetch, pollIntervalMs: 5, pingIntervalMs: 5 },
@@ -576,7 +552,7 @@ test("Architect /api/v1/responses flow: live chat stream, previous_response_id d
   assert.equal(r2.status, 200);
   assert.equal(responseCalls[1].body.previous_response_id, "resp_1");
   assert.equal(responseCalls[2].body.previous_response_id, undefined);
-  assert.match(responseCalls[2].body.input, /Next question/);
+  assert.deepEqual(responseCalls[2].body.input.map(m => m.content), ["Hi", "Hello world!", "Next question"]);
 
   // Turn 3: Compacted continuation -> rotates to cc:app-r2!
   const r3 = await loaded.fetch("https://editor.pascal.app/v1/messages", {
@@ -946,7 +922,6 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
         asset_overflow: true,
         auto_project_per_workspace: true,
         rotate_project_on_compact: true,
-        intercept_auto_mode_classifier: true,
       }),
     },
     { _fetch: mockFetch, pollIntervalMs: 5, pingIntervalMs: 5 },
@@ -1082,7 +1057,7 @@ async function architectImages(replies, options = {}) {
     ]));
   };
   const hooks = await PascalAuthPlugin({}, {
-    _fetch: mockFetch, workspaceId: "test_ws", projectId: "test_proj", ...options,
+    _fetch: mockFetch, workspaceId: "test_ws", projectId: "test_proj", nativeImages: false, ...options,
   });
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test_key" }));
   const send = (messages, extra = {}) => loaded.fetch("https://editor.pascal.app/v1/messages", {
@@ -1148,14 +1123,14 @@ test("Architect batches five tool images, keeps low-token valid decisions and re
   assert.equal(requests.length, 1);
   assert.doesNotMatch(requests[0].instructions, /event\.data/);
   assert.match(requests[0].instructions, /at most two images per step.*Read large source files in a separate step/);
-  assert.ok(requests[0].input.endsWith('[["asset_1","asset_2"],["asset_3","asset_4"],["asset_5"]]'));
+  assert.ok(requests[0].input.at(-1).content.endsWith('[["asset_1","asset_2"],["asset_3","asset_4"],["asset_5"]]'));
   messages.push({ role: "assistant", content: "Five pictures" }, { role: "user", content: [picture(6)] });
   assert.equal((await (await send(messages, opts)).json()).content[0].text, "Another picture");
   assert.equal(requests[1].previous_response_id, "resp_1");
   assert.doesNotMatch(requests[1].input, /asset_1/);
   assert.equal(requests[2].previous_response_id, undefined);
-  assert.match(requests[2].input, /asset_1/);
-  for (const r of requests.slice(1)) assert.ok(r.input.endsWith('[["asset_6"]]'));
+  assert.match(JSON.stringify(requests[2].input), /asset_1/);
+  for (const r of requests.slice(1)) assert.ok((typeof r.input === "string" ? r.input : r.input.at(-1).content).endsWith('[["asset_6"]]'));
   messages.push({ role: "assistant", content: "Another picture" }, { role: "user", content: "Now read a.js" });
   assert.equal((await (await send(messages, opts)).json()).stop_reason, "tool_use");
   assert.equal(requests[3].previous_response_id, "resp_3");
@@ -1371,4 +1346,251 @@ test("materializeImageBlocks caps forwarded images and marks older ones", async 
   assert.match(messages[0].content[2].text, /\[image asset_cap_2 \(image\/png/);
 });
 
+// Exercise the provider boundary so a fallback to Saved Automations fails the test.
+async function responsesHarness(replies = [], options = {}) {
+  const requests = [];
+  const logs = [];
+  const hooks = await PascalAuthPlugin({ client: { app: { log: ({ body }) => logs.push(body.message) } } }, {
+    workspaceId: "test_ws", projectId: "test_proj", autoProjectPerWorkspace: false,
+    ...options,
+    _fetch: async (url, init) => {
+      assert.ok(url.endsWith("/api/v1/responses"), url);
+      const payload = JSON.parse(init.body);
+      requests.push(payload);
+      const reply = replies.shift() ?? {};
+      if (reply instanceof Response) return reply;
+      const response = {
+        model: payload.model, id: "resp_" + requests.length, status: "completed",
+        output_text: "OK", usage: { input_tokens: 527844, output_tokens: 7 }, ...reply,
+      };
+      return new Response(makeSseStream([{ type: "response.completed", response }]));
+    },
+  });
+  const { fetch } = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  const send = (messages, overrides = {}) => fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST", headers: { "x-magpie-session": "a", "x-magpie-effort": "medium" },
+    body: JSON.stringify({ model: "pascal/claude-opus-5-6-architect-pro", messages, ...overrides }),
+  });
+  return { requests, send, logs };
+}
 
+test("qualified and legacy tiers pin the API model and effort despite a medium client default", async () => {
+  const { requests, send } = await responsesHarness();
+  const messages = [{ role: "user", content: "render" }];
+  for (const tier of ["low", "medium", "high", "pro"]) {
+    for (const prefix of ["pascal/", "pascal/claude-opus-5-6-", "pascal-", ""]) {
+      const model = prefix + "architect-" + tier + "[1m]";
+      assert.equal((await send(messages, { model })).status, 200);
+      assert.equal(requests.at(-1).model, "architect-" + tier);
+      assert.equal(requests.at(-1).reasoning.effort, tier);
+    }
+  }
+  assert.equal(_internal.resolveTargetEngine("pascal/architect", {}, "max").modelId, "architect-pro");
+  assert.equal(_internal.resolveTargetEngine("pascal/gpt-6-3-astra@1m", {}).modelId, "gpt-6-3-astra");
+  for (const model of ["pascal/claude-opus-5-6-architect-typo", "vendor/opus", "unknown", null]) {
+    assert.equal((await send(messages, { model })).status, 400);
+  }
+  assert.equal(requests.length, 16);
+});
+
+test("real client envelope: Git reminders vanish, attachments stay native, continuations only send new input", async () => {
+  const { send, requests, logs } = await responsesHarness();
+  const reminder = text => ({ type: "text", text: "<system-reminder># gitStatus\nCurrent branch: " + text + "</system-reminder>" });
+  const messages = [
+    { role: "user", content: [reminder("private-branch")] },
+    { role: "user", content: [picture(1), { type: "text", text: "Polish the model" }, picture(2)] },
+  ];
+  const first = await (await send(messages)).json();
+  assert.equal(first.usage.input_tokens, 527844);
+  assert.equal(first.usage.magpie_cache_unknown, true);
+  assert.equal(requests[0].input[0].content.filter(b => b.type === "input_image").length, 2);
+  assert.match(requests[0].input[0].content[0].text, /Polish the model/);
+  assert.doesNotMatch(JSON.stringify(requests[0]), /gitStatus|private-branch|USER TURN|read_project_asset/);
+  messages[0].content = [reminder("changed")];
+  messages.push({ role: "assistant", content: first.content }, {
+    role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: [picture(3)] }],
+  });
+  assert.equal((await send(messages)).status, 200);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.equal(requests[1].input[0].content[1].image_url, "data:image/png;base64,Aw==");
+  assert.doesNotMatch(JSON.stringify(requests[1]), /Polish the model|AQ==|Ag==/);
+  assert.ok(logs.some(l => l.includes('"deltaMode":true') && l.includes('"imageCount":1')));
+  assert.doesNotMatch(logs.join(" "), /data:image|Polish the model|private-branch/);
+});
+
+test("inactive conversation replays once with roles preserved, edited assistant history invalidates the delta", async () => {
+  const stale = Response.json({ error: { code: "previous_response_not_active" } }, { status: 409 });
+  const { requests, send } = await responsesHarness([{}, stale, {}]);
+  const messages = [{ role: "user", content: "start" }];
+  await send(messages);
+  messages.push({ role: "assistant", content: "OK" }, { role: "user", content: "next" });
+  assert.equal((await send(messages)).status, 200);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.equal(requests[2].previous_response_id, undefined);
+  assert.deepEqual(requests[2].input, messages);
+  messages.push({ role: "assistant", content: "edited" }, { role: "user", content: "continue" });
+  await send(messages);
+  assert.deepEqual(requests[3].input, messages);
+  assert.equal(requests[3].previous_response_id, undefined);
+});
+
+test("tier mismatch, interrupted stream and ambiguous POST failure do not create another paid turn", async () => {
+  for (const [reply, expected] of [
+    [{ model: "architect-medium" }, /model_mismatch/],
+    [new Response(makeSseStream([{ type: "response.created", response: { id: "partial" } }])), /without a completed/],
+    [new Response("bad gateway", { status: 502 }), /bad gateway/],
+  ]) {
+    const { requests, send } = await responsesHarness([reply]);
+    const res = await send([{ role: "user", content: "go" }]);
+    assert.equal(res.status, 502);
+    assert.match((await res.json()).error.message, expected);
+    assert.equal(requests.length, 1);
+  }
+});
+
+test("replay respects one full tool turn, the native image cap and explicit input limits", async () => {
+  const { requests, send } = await responsesHarness([], { maxImagesPerRequest: 1, maxContextChars: 32000 });
+  const result = content => ({ role: "user", content: [{ type: "tool_result", tool_use_id: "t", content }] });
+  const messages = [result("x".repeat(2000) + "old-tail"), { role: "assistant", content: "OK" },
+    result([{ type: "text", text: "y".repeat(2000) + "current-tail" }, picture(1), picture(2)])];
+  await send(messages);
+  const input = JSON.stringify(requests[0].input);
+  assert.doesNotMatch(input, /old-tail|AQ==/);
+  assert.match(input, /current-tail/);
+  assert.match(input, /Ag==/);
+  assert.equal((await send([result("z".repeat(33000))])).status, 413);
+  assert.equal(requests.length, 1);
+});
+
+test("live Pro max_credits response is a budget error, never an empty successful reply", async () => {
+  const { send, requests } = await responsesHarness([{
+    model: "architect-pro", reasoning: { effort: "xhigh" }, status: "incomplete",
+    incomplete_details: { reason: "max_credits" }, output_text: "",
+    usage: { input_tokens: 0, output_tokens: 0, input_tokens_details: { cached_tokens: 0 } },
+  }], { architectProMaxCredits: 50 });
+  const r = await send([{ role: "user", content: [picture(1)] }]);
+  assert.equal(r.status, 402);
+  assert.match((await r.json()).error.message, /max_credits/);
+  assert.equal(requests[0].metadata.pascal_max_credits, "50");
+  assert.equal(requests.length, 1);
+});
+
+test("The explicit hybrid route sends images to High and only text to Flash", async () => {
+  const log = [];
+  const hooks = await PascalAuthPlugin({}, {
+    projectId: "p", workspaceId: "w", autoProjectPerWorkspace: false,
+    _fetch: async (url, init) => {
+      const body = init.body && JSON.parse(init.body);
+      if (url.endsWith("/api/v1/responses")) {
+        log.push(body.model);
+        assert.equal(body.reasoning.effort, "high");
+        assert.equal(body.input[0].content[1].type, "input_image");
+        return new Response(makeSseStream([{ type: "response.completed", response: {
+          model: "architect-high", id: "img_1", status: "completed", output_text: "Blue circle and red triangle",
+        } }]));
+      }
+      if (url.includes("automations?")) return Response.json({ automations: [] });
+      if (body?.command.action === "create") {
+        log.push(body.command.specification.engine.modelId);
+        return Response.json({ automation: { id: "flash" } });
+      }
+      if (body?.command.action === "trigger") {
+        assert.equal(body.command.id, "flash");
+        const raw = JSON.stringify(body.command.event);
+        assert.doesNotMatch(raw, /base64|imageAssets|data:image/);
+        assert.match(raw, /Blue circle and red triangle/);
+        return Response.json({ runId: "run" });
+      }
+      if (url.endsWith("project-runs/run")) return Response.json({ run: {
+        status: "completed", id: "run", result: { model: "deepseek-v4-1-flash", output_text: "Red triangle" },
+      } });
+      throw new Error("Unexpected request " + url);
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  const messages = [
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: [picture(1)] }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "b", content: "done" }] },
+    { role: "user", content: "Shapes?" },
+  ];
+  const send = model => loaded.fetch("https://editor.pascal.app/v1/messages", {
+    body: JSON.stringify({ model: "pascal/" + model, messages }),
+  });
+  const model = "deepseek-v4-1-flash-vision";
+  const first = await (await send(model)).json();
+  messages.push({ role: "assistant", content: first.content }, { role: "user", content: "Which is on the right?" });
+  assert.equal((await (await send(model)).json()).content[0].text, "Red triangle");
+  assert.deepEqual(log, ["architect-high", "deepseek-v4-1-flash"]);
+});
+
+test("Flash stays on Flash, reuses the image upload and handles the live omission without rebilling", async () => {
+  let triggers = 0, uploads = 0;
+  const hooks = await PascalAuthPlugin({}, {
+    projectId: "p", workspaceId: "w", autoProjectPerWorkspace: false,
+    _fetch: async (url, init) => {
+      if (url.endsWith("/files/uploads") && init.method === "POST") {
+        uploads++;
+        return Response.json({ id: "asset_1", signedUrl: "https://storage.example/image", storageKey: "k" });
+      }
+      if (init.method === "PUT") return Response.json({ ok: true });
+      if (url.includes("automations?")) return Response.json({ automations: [] });
+      if (url.endsWith("/api/workspace/automations")) {
+        const { command } = JSON.parse(init.body);
+        if (command.action === "create") {
+          assert.equal(command.specification.engine.modelId, "deepseek-v4-1-flash");
+          return Response.json({ id: "auto_1" });
+        }
+        assert.equal(command.action, "trigger");
+        assert.deepEqual(command.event.data.imageAssets, ["asset_1"]);
+        return Response.json({ runId: "run_" + ++triggers });
+      }
+      if (url.includes("/project-runs/")) return Response.json({ run: {
+        status: "completed", credits: 0.611995,
+        result: {
+          model: "deepseek-v4-1-flash",
+          output_text: triggers === 1 ? 'The file came back with "[Image omitted: this model reads text only]"' : "Blue circle",
+          usage: { input_tokens: 40037, input_tokens_details: { cached_tokens: 0 }, output_tokens: 262 },
+        },
+      } });
+      throw new Error("Unexpected request " + url);
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  const send = text => loaded.fetch("https://editor.pascal.app/v1/messages", {
+    body: JSON.stringify({ model: "pascal/deepseek-v4-1-flash", messages: [
+      { role: "user", content: [picture(1)] }, { role: "user", content: text },
+    ] }),
+  });
+  for (let i = 0; i < 2; i++) {
+    const res = await send("Two shapes?");
+    assert.equal(res.status, 422);
+    assert.equal(res.headers.get("x-should-retry"), "false");
+    assert.match((await res.json()).error.message, /omitted the image.*run_1/);
+  }
+  assert.equal(triggers, 1);
+  const ok = await (await send("First shape?")).json();
+  assert.equal(ok.content[0].text, "Blue circle");
+  assert.equal(uploads, 1);
+  assert.equal(triggers, 2);
+});
+
+test("an upload failure aborts a split image turn before any Automation is started", async () => {
+  const calls = [];
+  const hooks = await PascalAuthPlugin({}, {
+    projectId: "p", workspaceId: "w", autoProjectPerWorkspace: false,
+    _fetch: async url => {
+      calls.push(url);
+      return Response.json({ error: "upload failed" }, { status: 400 });
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+    body: JSON.stringify({ model: "pascal/deepseek-v4-1-flash", messages: [
+      { role: "user", content: [picture(1)] }, { role: "user", content: "Shapes?" },
+    ] }),
+  });
+  assert.ok(res.status >= 400);
+  assert.match((await res.json()).error.message, /No Pascal run started/);
+  assert.equal(res.headers.get("x-should-retry"), "false");
+  assert.ok(calls.length > 0 && calls.every(url => url.endsWith("/files/uploads")));
+});
