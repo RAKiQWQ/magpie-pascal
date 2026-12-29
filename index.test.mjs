@@ -89,7 +89,7 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.equal(p.npm, "@ai-sdk/anthropic");
   assert.equal(p.website, "https://editor.pascal.app");
   assert.equal(p.keysUrl, "https://editor.pascal.app/settings");
-  assert.equal(Object.keys(p.models).length, 6);
+  assert.deepEqual(Object.keys(p.models), _internal.ALL_MODELS.map(m => m.id));
   assert.ok(p.models["claude-opus-5-6"]);
   assert.ok(p.models["claude-opus-5-6-architect-pro"]);
   assert.deepEqual(p.models["claude-opus-5-6"].modalities, {
@@ -107,27 +107,115 @@ test("package.json and opencode.mjs satisfy Magpie / OpenCode 1.x plugin contrac
   assert.ok(hooks.auth.methods[1].prompts.some((pr) => pr.type === "password"));
   assert.equal(typeof hooks.auth.methods[1].authorize, "function");
 
-  // show_all_models off -> 6 models
-  const modelsOff = await hooks.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
-  assert.equal(Object.keys(modelsOff).length, 6);
-  assert.equal(modelsOff["claude-opus-5-6"].api.npm, "@ai-sdk/anthropic");
-  assert.equal(modelsOff["claude-opus-5-6"].capabilities.attachment, true);
-  assert.equal(modelsOff["claude-opus-5-6"].capabilities.input.image, true);
-
-  // show_all_models on -> 24 models
-  const hooksAll = await PascalAuthPlugin({
-    magpie: makeMockMagpie({ show_all_models: true }),
-  });
-  const modelsOn = await hooksAll.provider.models(p, { auth: { type: "api", key: "sk_live_test" } });
-  assert.equal(Object.keys(modelsOn).length, _internal.ALL_MODELS.length);
-  assert.ok(modelsOn["gpt-6-3-astra"]);
-  assert.ok(modelsOn["gemini-4-neon"]);
-  assert.ok(modelsOn["architect-medium"]);
+  // Old installations may still store show_all_models=false. The provider
+  // now exposes all routes without requiring a preference change.
+  assert.ok(!hooks.auth.options.some(o => o.key === "show_all_models"));
+  const defaults = await hooks.provider.models(p);
+  assert.deepEqual(Object.keys(defaults), Object.keys(p.models));
+  assert.equal(defaults["claude-opus-5-6"].api.npm, "@ai-sdk/anthropic");
+  assert.equal(defaults["claude-opus-5-6"].capabilities.attachment, true);
+  assert.equal(defaults["claude-opus-5-6"].capabilities.input.image, true);
+  for (const id of ["gemini-helium", "gpt-6-3-astra", "deepseek-v4-1-flash", "architect-medium"]) {
+    assert.ok(defaults[id], id);
+  }
 
   // chat.headers propagates sessionID
   const hdrOut = { headers: {} };
   await hooks["chat.headers"]({ model: { providerID: "pascal" }, sessionID: "sess-123" }, hdrOut);
   assert.equal(hdrOut.headers["x-pascal-session"], "sess-123");
+});
+
+test("Magpie fetches all Pascal engines, merges Architect aliases and preserves old selections", async () => {
+  const seen = [];
+  const responses = ["architect", "architect-low", "architect-medium", "architect-high", "architect-pro"];
+  const hooks = await PascalAuthPlugin({ magpie: makeMockMagpie({ show_all_models: false }) }, {
+    origin: "https://vendor.invalid", projectId: "selected",
+    _fetch: async (url, init) => {
+      assert.equal(init.method, "GET");
+      assert.equal(init.headers.Authorization, "Bearer test");
+      seen.push(url);
+      if (url.endsWith("/api/v1/models")) return Response.json({
+        data: responses.flatMap(id => [{ id }, { id: "pascal-" + id }]),
+      });
+      if (url.includes("/api/scenes")) return Response.json({ scenes: [
+        { id: "first", ownerId: "wrong" }, { id: "selected", organizationId: "right" },
+      ] });
+      assert.ok(url.endsWith("/api/workspace/automations?workspaceId=organization%3Aright"));
+      return Response.json({ models: [..._internal.KNOWN_AUTOMATION_MODELS].map(id => ({ id, name: id })) });
+    },
+  });
+  const models = await hooks.provider.models({}, { auth: { type: "api", key: "test" }, refresh: true });
+  assert.equal(seen.length, 3);
+  assert.deepEqual(Object.keys(models), _internal.ALL_MODELS.map(m => m.id));
+  assert.equal(models[Symbol.for("magpie.fellBack")], undefined);
+  assert.deepEqual(Object.keys(models["gemini-helium"].variants), ["low", "medium", "high", "max"]);
+  assert.ok(models["claude-opus-5-6-architect-pro"]);
+  assert.ok(models["claude-haiku-5-5"]);
+});
+
+test("Refreshed Pascal models route by account, including a cold start with only Magpie's saved list", async () => {
+  const first = { type: "api", key: "first", metadata: { workspaceId: "a" } };
+  const second = { type: "api", key: "second", metadata: { workspaceId: "b" } };
+  const captured = [];
+  let available = ["gemini-helium"];
+  const make = () => PascalAuthPlugin({}, {
+    origin: "https://vendor.invalid", autoProjectPerWorkspace: false, projectId: "test",
+    _fetch: async (url, init) => {
+      if (url.endsWith("/api/v1/models")) return Response.json({ data: [{ id: "architect-medium" }] });
+      if (url.includes("automations?")) {
+        const ids = url.endsWith("workspaceId=a") ? available : ["account-b-only"];
+        return Response.json({ models: ids.map(id => ({ id, name: id.toUpperCase() })), automations: [] });
+      }
+      if (url.endsWith("/api/workspace/automations")) {
+        captured.push(JSON.parse(init.body).command.specification.engine);
+        return Response.json({ message: "inspection only" }, { status: 400 });
+      }
+      throw new Error("Unexpected request " + url);
+    },
+  });
+  const hooks = await make();
+  const ask = async (plugin, auth) => {
+    const client = await plugin.auth.loader(async () => auth);
+    return client.fetch("https://vendor.invalid/v1/messages", {
+      headers: { "x-magpie-effort": "low" },
+      body: JSON.stringify({ model: "pascal/example-next", messages: [{ role: "user", content: "Hello" }] }),
+    });
+  };
+  assert.deepEqual(Object.keys(await hooks.provider.models({}, { auth: first })), ["architect-medium", "gemini-helium"]);
+  available = ["example-next"];
+  const updated = await hooks.provider.models({}, { auth: first, refresh: true });
+  assert.ok(!updated["gemini-helium"]);
+  assert.equal(updated["example-next"].name, "EXAMPLE-NEXT (Pascal)");
+  assert.equal((await ask(hooks, second)).status, 400);
+  assert.equal(captured.length, 0);
+  await ask(hooks, first);
+  await ask(await make(), first);
+  assert.deepEqual(captured, Array(2).fill({ type: "model", modelId: "example-next", effort: "low" }));
+  available = [];
+  await hooks.provider.models({}, { auth: first, refresh: true });
+  assert.equal((await ask(hooks, first)).status, 400);
+  assert.equal(captured.length, 2);
+});
+
+test("Pascal model listing keeps the last successful result on an outage and surfaces rejected keys", async () => {
+  let status = 200;
+  const hooks = await PascalAuthPlugin({}, { workspaceId: "w", _fetch: async url => {
+    if (status !== 200) return new Response(null, { status });
+    return Response.json(url.endsWith("/api/v1/models")
+      ? { data: [{ id: "architect-high" }] } : { models: [{ id: "gemini-helium" }] });
+  } });
+  const auth = { type: "api", key: "test" };
+  const list = () => hooks.provider.models({}, { auth });
+  const first = await list();
+  assert.deepEqual(Object.keys(first), ["claude-opus-5-6-architect-high", "gemini-helium"]);
+  status = 503;
+  const retained = await list();
+  assert.deepEqual(Object.keys(retained), Object.keys(first));
+  assert.equal(retained[Symbol.for("magpie.fellBack")], true);
+  status = 401;
+  await assert.rejects(list, { signIn: "expired" });
+  status = 503;
+  assert.equal(Object.keys(await list()).length, _internal.ALL_MODELS.length);
 });
 
 test("protocol helpers: effort resolution, workspace extraction, housekeeping, and JSON decision parsing", () => {

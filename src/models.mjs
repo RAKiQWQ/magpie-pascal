@@ -257,27 +257,9 @@ export const ARCHITECT_MODEL_ALIASES = new Map([
   ["claude-opus-5-6-architect-pro", "architect-pro"],
 ]);
 
-export const KNOWN_AUTOMATION_MODELS = new Set([
-  "claude-opus-5-6",
-  "claude-sonnet-5-6",
-  "claude-fable-5-2",
-  "gpt-6-2-astra",
-  "gpt-6-3-astra",
-  "gpt-6-2-sol",
-  "gpt-6-sol",
-  "gpt-6-1-terra",
-  "gpt-6-luna",
-  "gemini-4-carbon",
-  "gemini-4-neon",
-  "gemini-4-argon",
-  "gemini-helium",
-  "grok-4-7",
-  "amazon-ergo-1-0",
-  "glm-5-4",
-  "kimi-k3-1-pro",
-  "deepseek-v4-pro",
-  "deepseek-v4-1-flash",
-]);
+export const KNOWN_AUTOMATION_MODELS = new Set(
+  ALL_MODELS.map(m => m.id).filter(id => !ARCHITECT_MODEL_ALIASES.has(id) && id !== "claude-haiku-5-5"),
+);
 
 export function configModel(m) {
   const variants = m.variants && Object.keys(m.variants).length > 0 ? m.variants : undefined;
@@ -335,15 +317,23 @@ export function resolveEffort(body, defaultEffort, effortHeader = "") {
   return defaultEffort;
 }
 
-export function resolveTargetEngine(requestedModel, body, effortHeader = "") {
-  const clean = String(requestedModel || "")
+export function normalizeModelId(requestedModel) {
+  return String(requestedModel || "")
     .trim()
     .toLowerCase()
     .replace(/^pascal\//, "")
     .replace(/\[1m\]$/i, "")
     .replace(/@\d+[km]$/i, "")
     .trim();
+}
 
+export function resolveTargetEngine(requestedModel, body, effortHeader = "", routes) {
+  const clean = normalizeModelId(requestedModel);
+  const live = routes?.get(clean);
+  if (live) {
+    return live.mode === "architect" ? live
+      : { ...live, effort: resolveEffort(body, "medium", effortHeader) };
+  }
   if (ARCHITECT_MODEL_ALIASES.has(clean)) {
     return { mode: "architect", modelId: ARCHITECT_MODEL_ALIASES.get(clean) };
   }

@@ -11,7 +11,7 @@
 ## 核心特性
 
 - **双引擎路由（原生 Anthropic Messages 协议）**
-  - **Saved Automations 引擎**：`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-fable-5-2`、`claude-haiku-5-5`（以及可选开启的 GPT 6 / Gemini 4 / Grok 4.7 / DeepSeek V4 / GLM 5.4 / Kimi K3.1 / Amazon Ergo 等全部 Pascal Automations 模型）。
+  - **Saved Automations 引擎**：`claude-opus-5-6`、`claude-sonnet-5-6`、`claude-fable-5-2`、`claude-haiku-5-5`（以及账号可用的 GPT 6 / Gemini / Grok / DeepSeek / GLM / Kimi / Amazon Ergo 等模型）。
     - 自动管理 Saved Automations（60 次/小时/槽位），遇 `429` 自动轮换槽位（默认 5 槽）。
     - 对话超过 32 KB 时保留本轮内容和近期对话，较早的记录通过 Pascal 项目文件按需读取。
     - 检测到读图拒答或场景助手无法执行本地任务时，最多重试 2 次。输入 token 少不会触发重试。
@@ -66,6 +66,10 @@ magpie provider test pascal
 
 ## 支持的模型
 
+登录后，在 Magpie 的 **Providers → Pascal → Vendor’s list** 中点击 **Fetch models again**。插件从 Pascal 工作区读取可用模型，合并 Responses 的 Architect 档位。同一个档位只显示一次，保留原有的模型 ID。选择 **Picked only** 可自行缩小列表。
+
+旧版 `show_all_models` 开关已移除，原来保存的关闭状态不会限制列表。未登录时显示内置目录。刷新失败时 Magpie 可保留上次成功获取的列表。
+
 | 模型 ID | 显示名称 | 引擎 | 上下文 / 输出 |
 | --- | --- | --- | --- |
 | `pascal/claude-opus-5-6` | Claude Opus 5.6 (Pascal) | Saved Automations | 1M / 128K |
@@ -75,7 +79,7 @@ magpie provider test pascal
 | `pascal/claude-fable-5-2` | Claude Fable 5.2 (Pascal) | Saved Automations | 1M / 128K |
 | `pascal/claude-haiku-5-5` | Claude Sonnet 5.6 Fast (Pascal) | Saved Automations (`low` effort) | 1M / 128K |
 
-在 Magpie 的 **Providers → Pascal** 中开启 **「显示全部 Pascal 模型」**（`show_all_models`），还可额外列出：`architect-medium`、`architect-low`、`gpt-6-3-astra`、`gpt-6-2-astra`、`gpt-6-2-sol`、`gpt-6-sol`、`gpt-6-1-terra`、`gpt-6-luna`、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-argon`、`gemini-helium`、`grok-4-7`、`amazon-ergo-1-0`、`glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-pro`、`deepseek-v4-1-flash`。
+列表还包括 `architect-low`、`architect-medium` 和账号支持的 Gemini Helium、GPT、Grok、DeepSeek 等模型。上表中的 `claude-haiku-5-5` 沿用旧版快捷方式，实际调用 Sonnet 5.6，默认使用低推理强度。
 
 ---
 
@@ -89,7 +93,6 @@ magpie provider test pascal
 | `auto_project_per_workspace` | `true` | 按工作区目录自动查找/创建 `cc:<项目名>` 隔离会话与并发锁 |
 | `rotate_project_on_compact` | `true` | 检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2/-r3` |
 | `intercept_auto_mode_classifier` | `true` | 本地放行 Claude Code Auto Mode 分类器请求 |
-| `show_all_models` | `false` | 显示全部 Pascal 支持的扩展模型 |
 
 ### 高级 JSON 参数（可选）
 

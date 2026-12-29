@@ -1875,6 +1875,7 @@ async function handleArchitectResponses({
 
 export function createPascalFetch({
   getAuth,
+  catalog,
   state,
   getSettings,
   upstreamFetch = globalThis.fetch,
@@ -1947,7 +1948,15 @@ export function createPascalFetch({
     const magpieWorkDir = safeDecodeHeader(headers.get("x-magpie-work-dir"));
     const magpieSession = safeDecodeHeader(headers.get("x-magpie-session") || headers.get("x-pascal-session"));
 
-    const target = resolveTargetEngine(requestedModel, body, effortHeader);
+    let target;
+    try {
+      target = catalog
+        ? await catalog.resolve(auth, body, effortHeader, requestSignal)
+        : resolveTargetEngine(requestedModel, body, effortHeader);
+    } catch (err) {
+      if (requestSignal?.aborted) return anthropicErrorResponse(499, "api_error", "Request cancelled.");
+      return anthropicErrorResponse(err.httpStatus || 502, mapStatusToAnthropicErrorType(err.httpStatus), err.message);
+    }
     if (!target) {
       return anthropicErrorResponse(400, "invalid_request_error", "Unknown or missing Pascal model.");
     }

@@ -1,3 +1,4 @@
+import { createModelCatalog } from "./src/model-catalog.mjs";
 import { createPascalFetch, materializeImageBlocks } from "./src/handler.mjs";
 import {
   ALL_MODELS,
@@ -151,7 +152,6 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
       env.INTERCEPT_AUTO_MODE_CLASSIFIER,
       true,
     ),
-    showAllModels: parseBoolOption(opts.showAllModels, env.PASCAL_SHOW_ALL_MODELS, false),
     maxImagesPerRequest: Math.min(
       16,
       parseNumberOption(opts.maxImagesPerRequest, env.PASCAL_MAX_IMAGES, 12, 1),
@@ -203,6 +203,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
 
   const log = createLogger(client);
   const state = new PascalRuntimeState(log);
+  const catalog = createModelCatalog(getSettings, upstreamFetch);
 
   async function authorizeCustomApiKey(inputs, { signal } = {}) {
     const key = String(inputs?.apiKey || "").trim();
@@ -261,7 +262,6 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
     async config(cfg) {
       cfg.provider ??= {};
       const was = cfg.provider[PROVIDER] ?? {};
-      const baseModels = defaults.showAllModels ? ALL_MODELS : PRIMARY_MODELS;
       cfg.provider[PROVIDER] = {
         name: "Pascal",
         npm: ANTHROPIC_NPM,
@@ -270,7 +270,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
         keysUrl: KEYS_URL,
         ...was,
         models: {
-          ...Object.fromEntries(baseModels.map((m) => [m.id, configModel(m)])),
+          ...Object.fromEntries(ALL_MODELS.map((m) => [m.id, configModel(m)])),
           ...(was.models ?? {}),
         },
       };
@@ -323,18 +323,6 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
           labels: { zh: "本地放行 Claude Code Auto Mode 分类器" },
           descriptions: {
             zh: "在本地直接放行 Claude Code Auto Mode 安全分类器请求，避免消耗 Pascal 运行次数与积分。",
-          },
-        },
-        {
-          key: "show_all_models",
-          label: "Show all Pascal models",
-          description:
-            "Also list Architect Low/Medium and GPT, Gemini, Grok, DeepSeek, GLM, Kimi, and Amazon models supported by Pascal Automations.",
-          default: defaults.showAllModels,
-          filtersModels: true,
-          labels: { zh: "显示全部 Pascal 模型" },
-          descriptions: {
-            zh: "同时列出 Architect Low/Medium 以及 Pascal Automations 支持的 GPT、Gemini、Grok、DeepSeek、GLM、Kimi 等模型。",
           },
         },
       ],
@@ -406,6 +394,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
           apiKey: "pascal",
           fetch: createPascalFetch({
             getAuth,
+            catalog,
             state,
             getSettings,
             upstreamFetch,
@@ -471,11 +460,8 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
 
     provider: {
       id: PROVIDER,
-      async models(_provider, { auth } = {}) {
-        const showAll = readSwitch("show_all_models", defaults.showAllModels);
-        const apiUrl = `${getSettings(auth).origin}/v1`;
-        const list = showAll ? ALL_MODELS : PRIMARY_MODELS;
-        return Object.fromEntries(list.map((m) => [m.id, runtimeModel(m, apiUrl)]));
+      async models(_provider, { auth, signal } = {}) {
+        return catalog.list(auth, signal);
       },
     },
 
