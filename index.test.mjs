@@ -272,7 +272,7 @@ test("count_tokens, connectivity probe, and local housekeeping work via loader.f
   assert.deepEqual(JSON.parse(textDelta), { isNewTopic: false, title: null });
 });
 
-test("Saved Automation flow: 429 slot rotation, Stage-1 escalation retry, SSE output, and asset overflow cleanup", async () => {
+test("Saved Automation flow: 429 slot rotation, scene refusal recovery, SSE output, and asset overflow cleanup", async () => {
   let triggerCount = 0;
   let pollCount = 0;
   let uploadedAssetId = null;
@@ -326,7 +326,7 @@ test("Saved Automation flow: 429 slot rotation, Stage-1 escalation retry, SSE ou
     }
     if (u.includes("/api/project-runs/")) {
       pollCount += 1;
-      // Run 2 triggers a Stage-1 3D scene refusal to verify self-healing escalation retry
+      // Run 2 explicitly refuses the local action.
       if (u.endsWith("run_2")) {
         return Response.json({
           run: {
@@ -835,7 +835,7 @@ test("extractPascalUsage handles OpenAI, Anthropic, run-level, and unreported ca
   });
 });
 
-test("Image input: uploads image blocks as Pascal project assets, injects read_project_asset markers, caches, and retries Stage-1 short-circuits", async () => {
+test("Image input: uploads image blocks as Pascal project assets, injects read_project_asset markers, caches, and retries an explicit image refusal", async () => {
   const uploads = [];
   const triggers = [];
   const createdInstructions = [];
@@ -889,7 +889,7 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
     }
     if (u.includes("/api/project-runs/")) {
       const n = Number((u.match(/run_img_(\d+)/) || [])[1]);
-      // First attempt is a Stage-1 short-circuit that answers without opening the image (< 18K input tokens)
+      // First attempt explicitly reports that it cannot see the image.
       if (n === 1) {
         return Response.json({
           run: {
@@ -991,7 +991,7 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
   assert.equal(uploads[2].body.type, "image");
   assert.equal(uploads[2].body.mimeType, "image/png");
 
-  // First trigger was answered in Stage-1 (<18K input tokens), so it must retry even though it "finalized"
+  // Only an explicit refusal should cause the second trigger.
   assert.equal(triggers.length, 2);
   for (const event of triggers) {
     assert.deepEqual(event.data.imageAssets, ["asset_img_1"]);
@@ -1000,10 +1000,10 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
     assert.match(newest.content, /\[image asset_img_1 \(image\/png, \d+ KB\): open with read_project_asset\]/);
   }
   assert.equal(createdInstructions.length, 1);
-  assert.match(createdInstructions[0], /- IMAGES: `\[image asset_\.\.\.\]`/);
+  assert.match(createdInstructions[0], /data\.imageAssets.*read_project_asset in batches of at most two/);
   assert.match(createdInstructions[0], /at most two images per step/);
   assert.match(createdInstructions[0], /Read large source files in a separate step/);
-  assert.match(createdInstructions[0], /read_project_asset`, for `event\.data\.contextAsset` and for images/);
+  assert.match(createdInstructions[0], /data\.contextAsset.*read_project_asset/);
 
   // Second request with the same image reuses the cached asset without uploading again
   const res2 = await send();
@@ -1169,7 +1169,7 @@ test("Architect accepts a short image answer and stops after one correction on p
   assert.equal(requests.length, 3);
 });
 
-test("Architect retries an invalid low-token image decision with the current IDs", async () => {
+test("Architect corrects a missing-dialogue response with the current image IDs", async () => {
   const { send, requests } = await architectImages(["Please paste the dialogue.", { mode: "final", text: "Green" }]);
   const res = await send([{ role: "user", content: [picture(1)] }], { tools: [{ name: "Read" }] });
   assert.equal((await res.json()).content[0].text, "Green");
@@ -1593,4 +1593,138 @@ test("an upload failure aborts a split image turn before any Automation is start
   assert.match((await res.json()).error.message, /No Pascal run started/);
   assert.equal(res.headers.get("x-should-retry"), "false");
   assert.ok(calls.length > 0 && calls.every(url => url.endsWith("/files/uploads")));
+});
+
+test("Gemini Low: one run per short answer with CLI tools and no repeated image instruction", async () => {
+  const events = [];
+  let uploads = 0;
+  const hooks = await PascalAuthPlugin({}, {
+    projectId: "p", workspaceId: "w", autoProjectPerWorkspace: false,
+    _fetch: async (url, init = {}) => {
+      if (url.endsWith("/files/uploads") && init.method === "POST") {
+        uploads++;
+        return Response.json({ id: "asset_check", storageKey: "k", signedUrl: "https://storage.example/image" });
+      }
+      if (init.method === "PUT") return Response.json({ ok: true });
+      if (url.includes("automations?")) return Response.json({ automations: [] });
+      if (url.endsWith("/api/workspace/automations")) {
+        const { command } = JSON.parse(init.body);
+        if (command.action === "create") {
+          assert.deepEqual(command.specification.engine, { type: "model", modelId: "gemini-helium", effort: "low" });
+          return Response.json({ id: "helium" });
+        }
+        assert.equal(command.action, "trigger");
+        return Response.json({ runId: "r" + events.push(command.event.data) });
+      }
+      if (url.includes("/project-runs/")) {
+        const first = url.endsWith("/r1");
+        return Response.json({ run: {
+          id: first ? "r1" : "r2", status: "completed", result: {
+            model: "gemini-helium",
+            output_text: first ? "Green diamond, purple square, orange circle." : "W7R3, purple square",
+            usage: { input_tokens: first ? 39978 : 350, input_tokens_details: { cached_tokens: 0 }, output_tokens: 22 },
+          },
+        } });
+      }
+      throw new Error("Unexpected request " + url);
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  const messages = [{ role: "user", content: [{ type: "text", text: "W7R3. 图片内容？" }, picture(1)] }];
+  const send = async () => {
+    const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      headers: { "x-magpie-effort": "low" },
+      body: JSON.stringify({ model: "pascal/gemini-helium", messages, tools: [{ name: "Read" }] }),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const first = await send();
+  assert.equal(first.usage.input_tokens, 39978);
+  messages.push({ role: "assistant", content: first.content }, { role: "user", content: "代号和中间的图形？" });
+  const second = await send();
+  assert.equal(second.usage.input_tokens, 350);
+  assert.equal(second.content[0].text, "W7R3, purple square");
+  assert.equal(uploads, 1);
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[0].imageAssets, ["asset_check"]);
+  assert.match(events[1].dialogue[0].content, /W7R3/);
+  assert.match(events[1].dialogue[1].content, /purple square/);
+  assert.doesNotMatch(JSON.stringify(events[1]), /imageAssets|read_project_asset|WORKFLOW_EXECUTION_CUE|contextAsset/);
+});
+
+test("long history remains retrievable without requiring a full read on a small follow-up", () => {
+  const previous = "start-" + "文".repeat(195000) + "-end";
+  const messages = [
+    { role: "user", content: previous },
+    { role: "assistant", content: "Code 17" },
+    { role: "user", content: "Repeat the code" },
+  ];
+  const bundle = _internal.buildFullContextBundle({ messages }, false);
+  assert.ok(bundle.fullDoc.includes(previous));
+  assert.doesNotMatch(bundle.fullDoc, /Repeat the code/);
+  const meta = { id: "asset_hist", name: "context.txt", bytes: Buffer.byteLength(bundle.fullDoc) };
+  const event = _internal.buildAssetOverflowEvent(meta, bundle, false);
+  assert.deepEqual(event.data.dialogue, messages.slice(1));
+  assert.equal(event.data.historyAsset.id, meta.id);
+  assert.equal(event.data.historyAsset.lastOffset, 192000);
+  assert.ok(!event.data.contextAsset);
+  assert.ok(Buffer.byteLength(JSON.stringify(event)) <= 32200);
+  assert.throws(() => _internal.buildFullContextBundle({ messages }, false, { maxContextChars: 40000 }),
+    err => err.httpStatus === 413);
+});
+
+test("large current results remain complete while earlier file chunks are optional", () => {
+  const result = (id, content) => ({ role: "user", content: [{ type: "tool_result", tool_use_id: id, content }] });
+  const messages = [
+    { role: "user", content: "old".repeat(90000) },
+    { role: "assistant", content: "ok" },
+    { role: "user", content: "inspect both files" },
+    { role: "assistant", content: ["a","b"].map(id => ({ type: "tool_use", name: "Read", id, input: { file_path: id } })) },
+    result("a", "x".repeat(45000) + "tail-A"),
+    result("b", "y".repeat(45000) + "tail-B"),
+  ];
+  const bundle = _internal.buildFullContextBundle({ messages }, true);
+  const event = _internal.buildAssetOverflowEvent({ id: "asset_big" }, bundle, true);
+  const { offsets } = event.data.contextAsset;
+  assert.ok(offsets[0] > 0);
+  const mandatory = offsets.map(i => bundle.fullDoc.slice(i, i + 64000)).join("");
+  assert.match(mandatory, /inspect both files[\s\S]*tail-A[\s\S]*tail-B/);
+  assert.ok(Buffer.byteLength(JSON.stringify(event)) <= 32200);
+});
+
+test("Architect with tools accepts a valid plain image description even at low usage", async () => {
+  const { send, requests } = await architectImages(["A 3D scene with a railway station."]);
+  const reply = await send([{ role: "user", content: [picture(1)] }], { tools: [{ name: "Read" }] });
+  assert.equal((await reply.json()).content[0].text, "A 3D scene with a railway station.");
+  assert.equal(requests.length, 1);
+});
+
+test("an old Automation is never charged or cached as upgraded after a failed prompt update", async () => {
+  const actions = [];
+  const hooks = await PascalAuthPlugin({}, {
+    workspaceId: "w", projectId: "p", autoProjectPerWorkspace: false,
+    _fetch: async (url, init = {}) => {
+      if (url.includes("automations?")) return Response.json({ automations: [{
+        id: "old", revision: 2,
+        specification: {
+          name: "pascal2cc:chat:gemini-helium:low", projectId: "p", instructions: "Legacy instructions",
+          engine: { type: "model", modelId: "gemini-helium", effort: "low" },
+        },
+      }] });
+      const { command } = JSON.parse(init.body);
+      actions.push(command.action);
+      return Response.json({ error: "revision conflict" }, { status: 409 });
+    },
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test" }));
+  for (let i = 0; i < 2; i++) {
+    const res = await loaded.fetch("https://editor.pascal.app/v1/messages", {
+      headers: { "x-magpie-effort": "low" },
+      body: JSON.stringify({ model: "pascal/gemini-helium", messages: [{ role: "user", content: "What is 8+4?" }] }),
+    });
+    assert.equal(res.status, 409);
+    assert.match((await res.json()).error.message, /No run was started/);
+  }
+  assert.deepEqual(actions, ["update", "update"]);
 });

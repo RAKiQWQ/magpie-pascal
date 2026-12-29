@@ -8,7 +8,9 @@
 - `pascal/deepseek-v4-1-flash` 始终走 Flash Saved Automation。`pascal/deepseek-v4-1-flash-vision` 是单独的混合路由，有新图片时走 Architect High，文字轮走 Flash。两者都只访问 Pascal 及其签名上传地址。混合路由的文字轮只能看到先前的图片描述。
 - 未识别的模型直接返回 400。排查时查看日志中的 `Resolved Pascal route`、`Prepared Pascal /api/v1/responses payload` 和 `Pascal Architect route receipt`，分别核对解析结果、实际发送量、上游返回的模型。Pascal 的 Pro 响应可能显示 `xhigh`。
 - Responses 保留消息角色，移除 Claude 自动插入的 `system-reminder`。会话、模型、项目、账号、历史内容及上一条助手回复一致时使用 `previous_response_id`。历史被编辑、续传失效或插件重启时重新打包，默认只保留最近一轮完整工具结果。正文超过 `responsesMaxChars` 则返回 413，避免误发超长请求。
-- Saved Automation 每次独立运行。超出约 32 KB 的对话可用临时项目文件传递。图片上传缓存、Responses 续传与上游提示缓存相互独立。插件保留真实用量，缺失缓存字段时设置 `magpie_cache_unknown`。本地字符限制无法约束 Pascal 内部推理的 token 数。
+- Saved Automation 每次独立运行。对话超过 32 KB 时，如果本轮放得下，会直接传递本轮和最近的完整消息，较早记录放在临时文件 `historyAsset` 中按需读取。如果本轮本身很大，则用 `contextAsset` 提供所需的文件分块。开启临时文件后，上传失败会报错，避免把截断的内容当成完整对话。
+- `Prepared Pascal Automation input` 日志中的 `eventBytes` 是发送的事件大小，`contextAssetChars` 是包含本轮的文件字符数，`optionalHistoryChars` 是仅存放历史的文件字符数。Pascal 返回的 `input_tokens` 可包含同一任务中多次模型调用的输入，文件大小无法直接换算成该数值，也无法据此确定上下文窗口占用。
+- 图片上传缓存、Responses 续传与上游提示缓存相互独立。插件保留 Pascal 返回的用量，缺失缓存字段时设置 `magpie_cache_unknown`。
 - Claude Code 的权限分类请求不会自动批准。请使用手动授权。遇到上游 5xx 时插件不主动重发 Responses POST。若达到积分上限且没有输出，返回 `max_credits` 错误。
 
 ## 安装
@@ -66,13 +68,15 @@ magpie provider test pascal
 
 ---
 
+使用 Gemini Helium Low 时开启「显示全部 Pascal 模型」，选择 `pascal/gemini-helium` 并将推理强度设为 `low`。图片请求可能需要 Pascal 通过 `read_project_asset` 读取项目文件。文字追问可以直接利用前一轮的图片描述。
+
 ## 配置项
 
 ### Magpie 界面开关（Providers → Pascal）
 
 | 开关 Key | 默认值 | 说明 |
 | --- | --- | --- |
-| `asset_overflow` | `true` | 超过 32 KB 时通过临时 Pascal 项目文件传递完整上下文（最高 ~1M tokens） |
+| `asset_overflow` | `true` | 超过 32 KB 时将较早的对话转成按需读取的临时文件，本轮过长时传递所需分块 |
 | `auto_project_per_workspace` | `true` | 按工作区目录自动查找/创建 `cc:<项目名>` 隔离会话与并发锁 |
 | `rotate_project_on_compact` | `true` | 检测到 `/compact` 或高 Token 新会话时自动轮换到 `-r2/-r3` |
 | `show_all_models` | `false` | 显示全部 Pascal 支持的扩展模型 |
@@ -88,7 +92,7 @@ magpie plugin options magpie-pascal '{
   "maxDurationSec": 600,
   "maxSlots": 5,
   "failedRunCooldownMs": 120000,
-  "maxContextChars": 160000,
+  "maxContextChars": 2800000,
   "fullRecentToolTurns": 1,
   "nativeImages": true,
   "responsesMaxChars": 160000,
@@ -98,13 +102,15 @@ magpie plugin options magpie-pascal '{
 }'
 ```
 
+`maxContextChars` 控制 Automation 临时文件允许的最大字符数，超出时返回 413。Architect 的正文上限取它与 `responsesMaxChars` 的较小值。两者均不限制 Pascal 内部调用合计的 token 数。
+
 ### 图片分批和重试
 
 - **转发总量** 默认保留请求中最近 12 个图片块，包含历史消息。`maxImagesPerRequest` 或 `PASCAL_MAX_IMAGES` 可设为 1–16。超出上限的旧图片会替换为提示。一次粘贴 5 张图时，默认可全部转发，无需把总量改成 2。
 - **本地工具** 两条引擎每步最多发出 2 个按扩展名识别的图片 `Read` 调用（总量设为 1 时最多 1 个）。同一步还有其他文件 `Read` 时，先读其他文件。插件将暂缓的图片路径写入对话，交给模型在后续步骤重新请求。该限制不解析 Bash 脚本或其他工具的内部操作。
 - **Pascal 读图** Responses 默认通过 `input_image` 直接发送图片。设 `nativeImages: false` 可恢复项目资产方式。混合路由固定使用原生图片。Automations 通过 `read_project_asset` 读取上传的文件，复用同账号和项目内相同图片的上传结果。若 Pascal 明确返回图片被省略，插件会报告 422 并抑制重复计费，不会自行切换模型。
 - **积分** `architectProMaxCredits` 默认未设置。Pro 会在执行前检查最坏情况下的费用，额度太低可能不会启动。其他档位使用 `maxCredits`，Pascal 文档说明非 Pro 可能在完成一轮调用后才检查上限。
-- **异常回复** 带新图片时，Automations 保留原有的低输入量重试。Responses 遇到明确的读图拒答，或输入少于 18,000 tokens 且未返回有效工具决策时，最多追加一次纠正请求，可能产生额外积分。有效的短回答不会仅因输入量低而触发重试。带新图的流式聊天会先等候检查结果，避免输出两份回答。
+- **异常回复** 不再根据输入量、回答语言或长度要求 Pascal 重跑。明确的读图失败或场景助手拒答等情况最多追加一次纠正请求，可能产生额外积分。旧图片保留引用，不再附带要求每轮重新打开的指令。
 
 ### 工具执行完后出现连接错误
 

@@ -834,16 +834,14 @@ export class PascalRuntimeState {
         let rev = existing.revision || 1;
         if (needsUpdate) {
           const upd = await updateAutomationSpec(origin, apiKey, workspaceId, existing.id, rev, spec, signal, upstreamFetch);
-          if (upd.ok) {
-            rev = upd.json?.automation?.revision ?? rev + 1;
-            this.log("info", "Synced saved automation trusted instructions", { autoName, id: existing.id, revision: rev });
-          } else {
-            this.log("warn", "Failed updating existing automation", {
-              id: existing.id,
-              status: upd.status,
-              text: upd.text.slice(0, 200),
-            });
+          if (!upd.ok) {
+            // A stale spec can force a full workflow or carry a different spend limit.
+            this.automationCache.delete(cacheKey);
+            throw makePascalHttpError(upd.status,
+              "Pascal could not update saved automation " + existing.id + ". No run was started.");
           }
+          rev = upd.json?.automation?.revision ?? rev + 1;
+          this.log("info", "Synced saved automation trusted instructions", { autoName, id: existing.id, revision: rev });
         }
         this.automationCache.set(cacheKey, { id: existing.id, revision: rev, instrHash });
         return existing.id;

@@ -131,7 +131,7 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
     maxSlots: parseNumberOption(opts.maxSlots, env.PASCAL_MAX_SLOTS, 5, 1),
     failedRunCooldownMs: parseNumberOption(opts.failedRunCooldownMs, env.PASCAL_FAILED_RUN_COOLDOWN_MS, 120000),
     enableAssetOverflow: parseBoolOption(opts.enableAssetOverflow, env.PASCAL_ENABLE_ASSET_OVERFLOW, true),
-    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_MAX_CONTEXT_CHARS, 160000, 32000),
+    maxContextChars: parseNumberOption(opts.maxContextChars, env.PASCAL_MAX_CONTEXT_CHARS, 2800000, 32000),
     fullRecentToolTurns: parseNumberOption(opts.fullRecentToolTurns, env.PASCAL_FULL_RECENT_TOOL_TURNS, 1, 1),
     autoProjectPerWorkspace: parseBoolOption(
       opts.autoProjectPerWorkspace,
@@ -276,13 +276,13 @@ export async function PascalAuthPlugin(input = {}, pluginOptions = {}) {
       options: [
         {
           key: "asset_overflow",
-          label: "1M context asset overflow",
+          label: "Long conversation attachments",
           description:
-            "Upload context as a temporary Pascal project file when it exceeds 32 KB (supports up to ~1M tokens).",
+            "Keep earlier messages available on demand in a temporary file when an Automation exceeds 32 KB.",
           default: defaults.enableAssetOverflow,
-          labels: { zh: "1M 上下文临时文件溢出" },
+          labels: { zh: "长对话临时文件" },
           descriptions: {
-            zh: "上下文超过 32 KB 时自动通过临时 Pascal 项目文件传递完整对话（最高支持约 1M tokens）。",
+            zh: "Automation 超过 32 KB 时，旧对话以临时文件按需读取。本轮过长时仍通过文件完整传递。",
           },
         },
         {

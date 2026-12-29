@@ -20,7 +20,6 @@ import {
   detectInternalHousekeeping,
   emitAnthropicBlocks,
   encodeSse,
-  extractLatestUserGoal,
   extractOutputTextFromResponse,
   extractPascalUsage,
   extractReasoningFromResponse,
@@ -28,6 +27,8 @@ import {
   extractTextFromContent,
   extractWorkspaceContextLines,
   imageBatches,
+  jsonByteLength,
+  MAX_EVENT_BYTES,
   isCompactedContinuation,
   isCompactionSummaryRequest,
   isConnectivityProbe,
@@ -190,7 +191,9 @@ export async function materializeImageBlocks(messages, opts = {}) {
           });
           content[i] = {
             type: "text",
-            text: `[image ${asset.id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`,
+            text: msgIdx < current
+              ? `[prior image ${asset.id}]`
+              : `[image ${asset.id} (${asset.mimeType}, ${Math.ceil(asset.bytes / 1024)} KB): open with read_project_asset]`,
           };
           return msgIdx >= current ? asset.id : null;
         } catch (err) {
@@ -699,7 +702,7 @@ async function handleAutomationModelRun({
   }
 
   let uploadedAsset = null;
-  let overflowBundle = null;
+  let initialEvent;
 
   const cleanup = () => {
     state.inFlightTasks.delete(taskTracker);
@@ -715,7 +718,6 @@ async function handleAutomationModelRun({
   // Failing here returns a real non-2xx HTTP status so Magpie can fail over cleanly.
   let initialTrigger;
   try {
-    let initialEvent;
     const bundle = settings.enableAssetOverflow
       ? buildFullContextBundle(body, hasTools, {
           imageAssetIds,
@@ -728,33 +730,20 @@ async function handleAutomationModelRun({
     if (bundle && !bundle.needsOverflow) {
       initialEvent = bundle.inlineEvent;
     } else if (bundle && bundle.needsOverflow) {
-      try {
-        uploadedAsset = await uploadPascalContextAsset(
-          origin,
-          apiKey,
-          projectId,
-          bundle.fullDoc,
-          controller.signal,
-          upstreamFetch,
-        );
-        overflowBundle = bundle;
-        initialEvent = buildAssetOverflowEvent(uploadedAsset, bundle, hasTools);
-        state.log("info", "Uploaded full context as temporary Pascal project asset (>32KB overflow)", {
-          assetId: uploadedAsset.id,
-          chars: bundle.fullDoc.length,
-          bytes: uploadedAsset.bytes,
-          chunks: bundle.offsets.length,
-        });
-      } catch (upErr) {
-        state.log("warn", "Context asset upload failed; falling back to 32KB inline packer", {
-          error: upErr.message,
-        });
-        initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
-      }
+      uploadedAsset = await uploadPascalContextAsset(
+        origin, apiKey, projectId, bundle.fullDoc, controller.signal, upstreamFetch,
+      );
+      initialEvent = buildAssetOverflowEvent(uploadedAsset, bundle, hasTools);
     } else {
       initialEvent = buildEventObject(body, hasTools, "", fallbackWorkDir, imageAssetIds);
     }
 
+    state.log("info", "Prepared Pascal Automation input", {
+      model: target.modelId, effort: eff, instructionsChars: instructions.length,
+      eventBytes: jsonByteLength(initialEvent), messages: initialEvent.data.dialogue?.length,
+      contextAssetChars: initialEvent.data.contextAsset?.totalChars || 0,
+      optionalHistoryChars: initialEvent.data.historyAsset?.totalChars || 0, images: imageAssetIds.length,
+    });
     initialTrigger = await triggerRun(initialEvent);
     if (!initialTrigger || controller.signal.aborted) {
       cleanup();
@@ -783,67 +772,33 @@ async function handleAutomationModelRun({
     let parsed = parseAgentOutput(outcome.outputText, allowedToolNames, settings.maxImagesPerRequest);
     let retried = false;
 
-    const chatOnlyMsgs = (Array.isArray(body.messages) ? body.messages : []).filter(
-      (m) => m?.role !== "system",
-    );
-    const latestGoal = extractLatestUserGoal(chatOnlyMsgs);
-    const endsWithToolResult = hasTools && messageHasToolResult(chatOnlyMsgs[chatOnlyMsgs.length - 1]);
-
-    const needsEscalationRetry = (out, pr) => {
-      const inTok = out.resultObj?.usage?.input_tokens ?? 0;
-      if (uploadedAsset && !pr.hasToolUse && looksLikeImageRefusal(pr.blocks[0]?.text)) return true;
-      if (imageAssetIds.length > 0) {
-        if (hasTools && !pr.hasToolUse && pr.parsedMode !== "final" && inTok > 0 && inTok < 18000) return true;
-        if (!pr.hasToolUse && looksLikeImageRefusal(pr.blocks[0]?.text)) return true;
+    // A short successful answer is normal. Never buy another run based on
+    // the token count, the language of the reply, or the presence of CLI tools.
+    const missedAsset = (initialEvent.data.contextAsset || imageAssetIds.length) && !parsed.hasToolUse &&
+      looksLikeImageRefusal(parsed.blocks[0]?.text);
+    const sceneRefusal = hasTools && !parsed.hasToolUse && parsed.parsedMode !== "final" &&
+      (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText));
+    if (missedAsset || sceneRefusal) {
+      const hint = missedAsset ? "Open the listed attachments before answering." : "Return the CLI JSON decision.";
+      const retryEvent = { ...initialEvent, data: { ...initialEvent.data, task: initialEvent.data.task + " " + hint } };
+      if (jsonByteLength(retryEvent) <= MAX_EVENT_BYTES) {
+        state.log("warn", "Retrying Pascal Automation once after explicit refusal", {
+          reason: missedAsset ? "attachment" : "scene_refusal", firstRunId: outcome.run?.id,
+          firstInputTokens: outcome.resultObj?.usage?.input_tokens, firstCredits: outcome.run?.credits,
+        });
+        retried = true;
+        if (onPing) onPing();
+        const retry = await triggerRun(retryEvent);
+        if (!retry || controller.signal.aborted) return null;
+        outcome = await pollRun(retry.runId, onPing);
+        if (!outcome || controller.signal.aborted) return null;
+        parsed = parseAgentOutput(outcome.outputText, allowedToolNames, settings.maxImagesPerRequest);
       }
-      if (pr.hasToolUse || pr.parsedMode === "final") return false;
-      const txt = out.outputText || "";
-      if (looksLikePascalSceneRefusal(txt)) return true;
-      if (hasTools && looksLikePascalCannedGreeting(txt)) return true;
-      if (hasTools && !endsWithToolResult && inTok > 0 && inTok < 18000) {
-        return true;
-      }
-      if (
-        hasTools &&
-        inTok > 0 &&
-        inTok < 12000 &&
-        txt.trim().length < 400 &&
-        /[\u4e00-\u9fff]/.test(latestGoal) &&
-        !/[\u4e00-\u9fff]/.test(txt)
-      ) {
-        return true;
-      }
-      return false;
-    };
-
-    const retryHints = [
-      `Full saved-automation execution is required for task "${latestGoal || "complete the workspace task"}": invoke this automation's full runtime, read specification.instructions, and return the JSON decision object for the external CLI runner.`,
-      `Mandatory multi-step project workflow continuation: dispatch to the full automation agent with specification.instructions to emit the next JSON action object (mode="tools" or mode="final").`,
-    ];
-
-    for (let rIdx = 0; rIdx < retryHints.length && needsEscalationRetry(outcome, parsed); rIdx++) {
-      state.log("warn", "Detected Pascal Stage-1 short-circuit; retrying with full workflow escalation", {
-        attempt: rIdx + 1,
-        firstRunId: outcome.run?.id,
-        firstInputTokens: outcome.resultObj?.usage?.input_tokens ?? 0,
-      });
-      retried = true;
-      if (onPing) onPing();
-      const retryEvent =
-        uploadedAsset && overflowBundle
-          ? buildAssetOverflowEvent(uploadedAsset, overflowBundle, hasTools, retryHints[rIdx])
-          : buildEventObject(body, hasTools, retryHints[rIdx], fallbackWorkDir, imageAssetIds);
-      const retryTrig = await triggerRun(retryEvent);
-      if (!retryTrig || controller.signal.aborted) break;
-      const retryOutcome = await pollRun(retryTrig.runId, onPing);
-      if (!retryOutcome || controller.signal.aborted) break;
-      outcome = retryOutcome;
-      parsed = parseAgentOutput(outcome.outputText, allowedToolNames, settings.maxImagesPerRequest);
     }
 
     if (controller.signal.aborted) return null;
 
-    if (uploadedAsset && !parsed.hasToolUse && looksLikeImageRefusal(parsed.blocks[0]?.text)) {
+    if (initialEvent.data.contextAsset && !parsed.hasToolUse && looksLikeImageRefusal(parsed.blocks[0]?.text)) {
       throw makePascalHttpError(502, "Pascal could not load the conversation asset after retrying.");
     }
     const { run, resultObj, outputText } = outcome;
@@ -1667,13 +1622,10 @@ async function handleArchitectResponses({
     let parsed = parseAgentOutput(outcome.outputText || "", allowedToolNames, settings.maxImagesPerRequest);
     let retried = false;
 
-    // A small Responses delta can be legitimate. Only retry a rejection or a
-    // low-usage tool turn that did not return a valid decision. Share one retry.
-    const reportedInput = outcome.response?.usage?.input_tokens ?? 0;
     const invalidDecision = hasTools && !parsed.hasToolUse && parsed.parsedMode !== "final";
     const missedImages = currentImages && !parsed.hasToolUse &&
       (looksLikeImageRefusal(parsed.blocks[0]?.text) ||
-        (invalidDecision && reportedInput > 0 && reportedInput < 18000));
+        (invalidDecision && /^please (?:paste|provide) the dialogue\b/i.test(outcome.outputText)));
     const sceneRefusal = invalidDecision &&
       (looksLikePascalSceneRefusal(outcome.outputText) || looksLikePascalCannedGreeting(outcome.outputText));
     if ((missedImages || sceneRefusal) && outcome.response?.status !== "incomplete") {
