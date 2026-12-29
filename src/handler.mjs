@@ -307,6 +307,20 @@ async function handleVerifyProbe({
   }
 }
 
+function automationRunError(run, runId) {
+  // Pascal can leave run.error null and put the actual failure in its Responses object.
+  const nested = run?.result?.error;
+  const outer = run?.error;
+  const status = run?.status || "timeout";
+  const code = nested?.code || outer?.code || nested?.type || outer?.type || "";
+  const detail = nested?.message || (typeof nested === "string" && nested) ||
+    outer?.message || (typeof outer === "string" && outer) || `Pascal run ended with status: ${status}`;
+  const credits = Number(run?.credits);
+  const cost = credits > 0 ? `, ${credits} credits` : "";
+  const message = `[Pascal ${code || status}] ${String(detail).slice(0, 500)} (run ${runId}${cost})`;
+  return makePascalHttpError(502, message, code);
+}
+
 async function handleAutomationModelRun({
   origin,
   apiKey,
@@ -317,6 +331,7 @@ async function handleAutomationModelRun({
   accountDefaults,
   settings,
   fallbackWorkDir,
+  magpieSession,
   state,
   requestSignal,
   upstreamFetch,
@@ -353,7 +368,29 @@ async function handleAutomationModelRun({
   );
   const hasTools = allowedToolNames.size > 0;
   const kind = hasTools ? "agent" : "chat";
-  const imageAssetIds = await materializeImageBlocks(Array.isArray(body.messages) ? body.messages : [], {
+  const eff = target.effort || "medium";
+  const slotKey = `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${target.modelId}|${eff}`;
+  // Claude Code may replay a failed SSE request as non-streaming. Fingerprint the
+  // original messages before replacing images with temporary asset IDs.
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const failureKey = settings.failedRunCooldownMs > 0 && messageHasToolResult(messages.at(-1))
+    ? sha256(JSON.stringify([slotKey, magpieSession, messages]))
+    : null;
+  if (failureKey) {
+    const previous = state.failedToolRuns.get(failureKey);
+    if (previous && previous.until > Date.now()) {
+      const seconds = Math.ceil((previous.until - Date.now()) / 1000);
+      state.log("warn", "Skipped duplicate paid Pascal tool continuation", { runId: previous.runId });
+      return anthropicErrorResponse(
+        502,
+        "api_error",
+        `${previous.message} Duplicate retry suppressed for ${seconds}s. No new Pascal run was started.`,
+        { "x-should-retry": "false" },
+      );
+    }
+    state.failedToolRuns.delete(failureKey);
+  }
+  const imageAssetIds = await materializeImageBlocks(messages, {
     origin,
     apiKey,
     projectId,
@@ -363,7 +400,6 @@ async function handleAutomationModelRun({
   });
   const instructions = buildTrustedInstructions(body, settings.enableAssetOverflow);
   const isStream = Boolean(body.stream);
-  const eff = target.effort || "medium";
   const msgId = `msg_${randomHex(12)}`;
 
   state.log("info", "Triggering Pascal saved-automation model run", {
@@ -424,12 +460,13 @@ async function handleAutomationModelRun({
     }
   }
 
-  const slotKey = `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${target.modelId}|${eff}`;
-
   async function triggerRun(eventObj) {
     if (imageAssetIds.length > 0) {
       eventObj.data.imageAssets = imageAssetIds;
-      eventObj.data.task = `First open every event.data.imageAssets id with read_project_asset. ${eventObj.data.task || ""}`.trim();
+      const readImages = eventObj.data.contextAsset
+        ? "After loading contextAsset, open event.data.imageAssets with read_project_asset in batches of at most two before answering."
+        : "First open every event.data.imageAssets id with read_project_asset. Use batches of at most two.";
+      eventObj.data.task = `${readImages} ${eventObj.data.task || ""}`.trim();
     }
     let slot = state.activeSlotMap.get(slotKey) || 1;
     let startResp = null;
@@ -602,10 +639,19 @@ async function handleAutomationModelRun({
     taskTracker.runId = null;
     taskTracker.responseId = null;
 
-    if (!run || (run.status !== "completed" && run.status !== "waiting")) {
-      const errMsg = run?.error || `Pascal run ended with status: ${run?.status || "timeout"}`;
-      const err = makePascalHttpError(502, `[Pascal ${run?.status || "timeout"}] ${errMsg}`);
-      err.anthropicType = "api_error";
+    if (!run || (run.status !== "completed" && run.status !== "waiting") || run.result?.status === "failed") {
+      const err = automationRunError(run, runId);
+      if (failureKey && (run?.status === "failed" || run?.result?.status === "failed") && run.credits > 0) {
+        err.retryable = false;
+        state.failedToolRuns.set(failureKey, {
+          runId,
+          message: err.message,
+          until: Date.now() + settings.failedRunCooldownMs,
+        });
+        if (state.failedToolRuns.size > 128) {
+          state.failedToolRuns.delete(state.failedToolRuns.keys().next().value);
+        }
+      }
       throw err;
     }
 
@@ -843,7 +889,10 @@ async function handleAutomationModelRun({
         status,
         errType,
         err.message,
-        status === 403 ? { "x-magpie-sign-in": "kept" } : {},
+        {
+          ...(status === 403 ? { "x-magpie-sign-in": "kept" } : {}),
+          ...(err.retryable === false ? { "x-should-retry": "false" } : {}),
+        },
       );
     } finally {
       cleanup();
@@ -1896,6 +1945,7 @@ export function createPascalFetch({
       accountDefaults,
       settings,
       fallbackWorkDir: magpieWorkDir,
+      magpieSession,
       state,
       requestSignal,
       upstreamFetch,

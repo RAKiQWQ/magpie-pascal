@@ -1036,6 +1036,132 @@ test("Image input: uploads image blocks as Pascal project assets, injects read_p
   assert.deepEqual(triggers[2].data.imageAssets, ["asset_img_1"]);
 });
 
+test("paid tool failure: preserve nested Pascal error and suppress identical SSE and JSON replays", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const triggers = [];
+  const uploads = [];
+  const deleted = [];
+  const mockFetch = async (url, init = {}) => {
+    if (url.endsWith("/files/uploads") && init.method === "POST") {
+      const id = `asset_${uploads.push(JSON.parse(init.body).type)}`;
+      return Response.json({ id, signedUrl: `https://storage.example/${id}`, storageKey: id });
+    }
+    if (init.method === "PUT") return Response.json({ ok: true });
+    if (init.method === "DELETE") {
+      deleted.push(url.split("/").at(-1));
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes("/api/workspace/automations?")) return Response.json({ automations: [] });
+    if (url.endsWith("/api/workspace/automations")) {
+      const { command } = JSON.parse(init.body);
+      if (command.action === "create") return Response.json({ id: "auto_test" });
+      if (command.action === "trigger") {
+        return Response.json({ runId: `run_${triggers.push(command.event.data)}` });
+      }
+    }
+    if (url.includes("/api/project-runs/")) {
+      return Response.json({ run: {
+        status: "failed", error: null, credits: 54.52,
+        result: { status: "failed", error: { code: "server_error", message: "The Architect could not run this turn" } },
+      } });
+    }
+    throw new Error(`Unexpected: ${url}`);
+  };
+  const hooks = await PascalAuthPlugin({}, {
+    _fetch: mockFetch, workspaceId: "test_ws", projectId: "test_proj", failedRunCooldownMs: 120000,
+  });
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test_key" }));
+  const results = Array.from({ length: 8 }, (_, i) => ({
+    type: "tool_result", tool_use_id: `tool_${i}`,
+    content: i < 3 ? "x".repeat(33000) : [{
+      type: "image",
+      source: { type: "base64", media_type: "image/jpeg", data: Buffer.from([i]).toString("base64") },
+    }],
+  }));
+  const send = (stream, session = "a") => loaded.fetch("https://editor.pascal.app/v1/messages", {
+    method: "POST",
+    headers: { "x-magpie-session": session },
+    body: JSON.stringify({
+      stream, model: "claude-opus-5-6", tools: [{ name: "Read", input_schema: { type: "object" } }],
+      messages: [
+        { role: "user", content: "Review the files and pictures" },
+        { role: "assistant", content: results.map(r => ({
+          type: "tool_use", name: "Read", id: r.tool_use_id, input: { file_path: r.tool_use_id },
+        })) },
+        { role: "user", content: results },
+      ],
+    }),
+  });
+
+  const events = await parseAnthropicSse(await send(true));
+  assert.equal(events.at(-1).event, "error");
+  assert.match(events.at(-1).data.error.message, /server_error.*The Architect could not run this turn.*run_1.*54\.52 credits/);
+  assert.equal(triggers[0].imageAssets.length, 5);
+  assert.deepEqual(triggers[0].contextAsset.offsets, [0, 64000]);
+  assert.match(triggers[0].task, /After loading contextAsset.*batches of at most two/);
+  assert.deepEqual(deleted, [triggers[0].contextAsset.id]);
+
+  for (const stream of [true, false]) {
+    const duplicate = await send(stream);
+    assert.equal(duplicate.status, 502);
+    assert.equal(duplicate.headers.get("x-should-retry"), "false");
+    assert.match((await duplicate.json()).error.message, /run_1.*Duplicate retry suppressed/);
+  }
+  assert.equal(triggers.length, 1);
+  assert.equal(uploads.length, 6);
+
+  const other = await send(false, "b");
+  assert.equal(other.headers.get("x-should-retry"), "false");
+  assert.match((await other.json()).error.message, /server_error.*run_2/);
+  now += 120001;
+  assert.match((await (await send(false)).json()).error.message, /run_3/);
+  results[0].content = "changed";
+  assert.match((await (await send(false)).json()).error.message, /run_4/);
+});
+
+test("a tool continuation can retry after an unbilled failure or with the cooldown disabled", async () => {
+  for (const [credits, failedRunCooldownMs] of [[0, 120000], [5, 0]]) {
+    let triggers = 0;
+    const mockFetch = async (url, init = {}) => {
+      if (url.includes("/api/workspace/automations?")) return Response.json({ automations: [] });
+      if (url.endsWith("/api/workspace/automations")) {
+        const { command } = JSON.parse(init.body);
+        if (command.action === "create") return Response.json({ id: "auto_test" });
+        if (command.action === "trigger") return Response.json({ runId: `run_${++triggers}` });
+      }
+      if (url.endsWith("/project-runs/run_1")) {
+        return Response.json({ run: { status: "failed", error: { code: "unavailable", message: "Try later" }, credits } });
+      }
+      if (url.endsWith("/project-runs/run_2")) {
+        return Response.json({ run: { status: "completed", result: { output_text: '{"mode":"final","text":"Done"}' } } });
+      }
+      throw new Error(`Unexpected: ${url}`);
+    };
+    const hooks = await PascalAuthPlugin({}, {
+      _fetch: mockFetch, workspaceId: "test_ws", projectId: "test_proj", failedRunCooldownMs,
+    });
+    const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "test_key" }));
+    const send = () => loaded.fetch("https://editor.pascal.app/v1/messages", {
+      body: JSON.stringify({
+        model: "claude-opus-5-6", tools: [{ name: "Read" }],
+        messages: [
+          { role: "user", content: "Check the output" },
+          { role: "assistant", content: [{ type: "tool_use", id: "tool_1", name: "Read", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "tool_1", content: "ok" }] },
+        ],
+      }),
+    });
+    const first = await send();
+    assert.equal(first.headers.get("x-should-retry"), null);
+    assert.match((await first.json()).error.message, /unavailable.*Try later/);
+    const second = await send();
+    assert.equal(second.status, 200);
+    assert.equal((await second.json()).content[0].text, "Done");
+    assert.equal(triggers, 2);
+  }
+});
+
 test("materializeImageBlocks caps forwarded images and marks older ones", async () => {
   const state = { log: () => {}, imageAssetCache: new Map() };
   let uploads = 0;

@@ -101,6 +101,7 @@ magpie plugin options magpie-pascal '{
   "architectProMaxCredits": null,
   "maxDurationSec": 600,
   "maxSlots": 5,
+  "failedRunCooldownMs": 120000,
   "maxContextChars": 2800000,
   "fullRecentToolTurns": 3,
   "autoProjectPrefix": "cc:",
@@ -108,6 +109,14 @@ magpie plugin options magpie-pascal '{
   "maxImagesPerRequest": 12
 }'
 ```
+
+### 工具执行完后出现连接错误
+
+使用 Saved Automations 时，可以按插件日志中的 `runId` 核对 Pascal 运行记录。若 Pascal 已把任务标为 `failed`，插件会返回上游错误码、错误信息、运行 ID 和可用的积分记录。客户端可能只显示 `Claude API connection error`。
+
+当工具结果对应的任务失败且 Pascal 已记录积分时，同一插件实例默认在 120 秒内拦截同账号、项目、模型、推理强度及会话中消息完全相同的重试，包括从流式切换到非流式的请求。修改消息后可立即继续。此保护不跨进程或账号，重启后清空。用 `failedRunCooldownMs` 或 `PASCAL_FAILED_RUN_COOLDOWN_MS` 调整时长，设为 `0` 可关闭。
+
+若多张图片和长源码一起返回后反复失败，可以把源码和图片分开读取，每步先试 1–2 张图片。插件会给模型这项建议，实际工具调用数量由模型决定。
 
 ---
 

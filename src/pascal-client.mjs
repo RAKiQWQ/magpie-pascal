@@ -411,6 +411,8 @@ export class PascalRuntimeState {
     this.automationCache = new Map();
     // key: `${origin}|${apiKeyHash}|${workspaceId}|${projectId}|${kind}|${modelId}|${effort}` -> slot (1..maxSlots)
     this.activeSlotMap = new Map();
+    // Paid failures of tool continuations, keyed by account, project, model and conversation digest.
+    this.failedToolRuns = new Map();
     // key: `${origin}|${apiKeyHash}|${projectId}|${modelId}|${sessionKey}` -> { lastResponseId, lastMsgCount, prevUserCount, prevUserHash }
     this.responsesThreadCache = new Map();
     // key: `${origin}|${apiKeyHash}|${workspacePath}` -> entry
